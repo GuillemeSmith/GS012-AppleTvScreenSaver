@@ -1,5 +1,13 @@
 import Foundation
 
+enum SlideTiming {
+    /// Duration of the crossfade between two mosaics.
+    static let fadeSec: Double = 0.9
+    /// How long before the end of a video the next mosaic starts fading in,
+    /// so the crossfade finishes right when the video ends.
+    static let videoLeadSec: Double = 1.0
+}
+
 enum MediaOrientation: String, Codable {
     case portrait
     case landscape

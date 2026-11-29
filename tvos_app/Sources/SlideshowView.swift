@@ -441,8 +441,8 @@ private struct SlideCanvasView: View {
                 onOrientationDetected: { size in
                     client.updateOrientation(for: item.id, size: size)
                 },
-                onVideoEnded: { sid in
-                    client.notifyVideoEnded(slideId: sid)
+                onVideoTransitionPoint: { sid in
+                    client.videoReachedTransitionPoint(slideId: sid)
                 }
             )
             .id("video-\(item.id)")

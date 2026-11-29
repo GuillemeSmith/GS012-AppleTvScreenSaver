@@ -1,6 +1,6 @@
 name: "Apple TV Souvenirs (Google Drive Cloud)"
 slug: "appletv_souvenirs"
-version: "1.4.1"
+version: "1.4.2"
 description: "Serveur ultra-léger Wi-Fi local synchronisé à 100 % avec votre dossier Google Drive (0 Mo stocké sur le Raspberry Pi)"
 url: "https://github.com/GuillemeSmith/GS012-AppleTvScreenSaver"
 arch:

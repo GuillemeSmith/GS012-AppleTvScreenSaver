@@ -428,7 +428,7 @@ struct VideoTileBoxView: View {
     let isOutgoing: Bool
     let needsOrientationProbe: Bool
     let onOrientationDetected: (CGSize) -> Void
-    let onVideoEnded: (UUID) -> Void
+    let onVideoTransitionPoint: (UUID) -> Bool
 
     @State private var posterImage: UIImage?
     @State private var resolvedVideoURL: URL
@@ -444,7 +444,7 @@ struct VideoTileBoxView: View {
         isOutgoing: Bool,
         needsOrientationProbe: Bool,
         onOrientationDetected: @escaping (CGSize) -> Void,
-        onVideoEnded: @escaping (UUID) -> Void
+        onVideoTransitionPoint: @escaping (UUID) -> Bool
     ) {
         self.item = item
         self.videoURL = videoURL
@@ -456,7 +456,7 @@ struct VideoTileBoxView: View {
         self.isOutgoing = isOutgoing
         self.needsOrientationProbe = needsOrientationProbe
         self.onOrientationDetected = onOrientationDetected
-        self.onVideoEnded = onVideoEnded
+        self.onVideoTransitionPoint = onVideoTransitionPoint
         _posterImage = State(initialValue: ImageMemoryCache.shared.get("thumb:\(item.id)"))
         let cachedURL = VideoDiskCache.shared.cachedFileURL(
             itemId: item.id,
@@ -493,12 +493,12 @@ struct VideoTileBoxView: View {
                     url: resolvedVideoURL,
                     slideId: slideId,
                     isHero: isHero,
-                    isMuted: isOutgoing ? true : isMuted,
+                    isMuted: isMuted,
                     isPaused: isPaused,
                     isOutgoing: isOutgoing,
                     needsOrientationProbe: needsOrientationProbe,
                     onOrientationDetected: onOrientationDetected,
-                    onVideoEnded: onVideoEnded
+                    onVideoTransitionPoint: onVideoTransitionPoint
                 )
             }
         }
@@ -542,31 +542,59 @@ struct VideoTileView: UIViewRepresentable {
     let isOutgoing: Bool
     let needsOrientationProbe: Bool
     let onOrientationDetected: (CGSize) -> Void
-    let onVideoEnded: (UUID) -> Void
+    let onVideoTransitionPoint: (UUID) -> Bool
 
     final class Coordinator {
         var player: AVPlayer?
         var endObserver: NSObjectProtocol?
+        var timeObserver: Any?
         var readyObservation: NSKeyValueObservation?
         var sizeTask: Task<Void, Never>?
+        var audioFadeTimer: Timer?
         var currentURL: URL?
         var isPaused = false
         var isOutgoing = false
         var hasFinishedPlaying = false
+        var transitionTriggered = false
+        var didStartAudioFade = false
+
+        func beginAudioFadeOut(player: AVPlayer, duration: TimeInterval) {
+            guard !didStartAudioFade else { return }
+            didStartAudioFade = true
+            let startVolume = player.volume
+            let startDate = Date()
+            audioFadeTimer?.invalidate()
+            audioFadeTimer = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak player, weak self] timer in
+                let progress = min(1.0, Date().timeIntervalSince(startDate) / max(0.05, duration))
+                player?.volume = startVolume * Float(1.0 - progress)
+                if progress >= 1.0 {
+                    timer.invalidate()
+                    self?.audioFadeTimer = nil
+                }
+            }
+        }
 
         func cleanup() {
             sizeTask?.cancel()
             sizeTask = nil
             readyObservation?.invalidate()
             readyObservation = nil
+            audioFadeTimer?.invalidate()
+            audioFadeTimer = nil
             if let obs = endObserver {
                 NotificationCenter.default.removeObserver(obs)
                 endObserver = nil
+            }
+            if let token = timeObserver {
+                player?.removeTimeObserver(token)
+                timeObserver = nil
             }
             player?.pause()
             player?.replaceCurrentItem(with: nil)
             player = nil
             currentURL = nil
+            transitionTriggered = false
+            didStartAudioFade = false
         }
     }
 
@@ -590,7 +618,10 @@ struct VideoTileView: UIViewRepresentable {
         }
         uiView.playerLayer.videoGravity = isHero ? .resizeAspect : .resizeAspectFill
         if let player = context.coordinator.player {
-            player.isMuted = isOutgoing ? true : isMuted
+            player.isMuted = isMuted
+            if isOutgoing {
+                context.coordinator.beginAudioFadeOut(player: player, duration: SlideTiming.fadeSec)
+            }
             if isPaused {
                 player.pause()
             } else if !isOutgoing && !context.coordinator.hasFinishedPlaying && player.timeControlStatus != .playing {
@@ -608,7 +639,7 @@ struct VideoTileView: UIViewRepresentable {
         let asset = AVURLAsset(url: url)
         let playerItem = AVPlayerItem(asset: asset)
         let player = AVPlayer(playerItem: playerItem)
-        player.isMuted = isOutgoing ? true : isMuted
+        player.isMuted = isMuted
         if url.isFileURL {
             player.automaticallyWaitsToMinimizeStalling = false
             playerItem.preferredForwardBufferDuration = 0
@@ -623,6 +654,8 @@ struct VideoTileView: UIViewRepresentable {
         context.coordinator.isPaused = isPaused
         context.coordinator.isOutgoing = isOutgoing
         context.coordinator.hasFinishedPlaying = false
+        context.coordinator.transitionTriggered = false
+        context.coordinator.didStartAudioFade = false
         context.coordinator.currentURL = url
         context.coordinator.player = player
 
@@ -636,17 +669,50 @@ struct VideoTileView: UIViewRepresentable {
         }
 
         let coord = context.coordinator
+        let currentSlideId = slideId
+        let transitionHandler = onVideoTransitionPoint
+        let leadSec = SlideTiming.videoLeadSec
+
+        // Start the next mosaic's crossfade shortly BEFORE the video ends (if the minimum
+        // slide duration is already reached) so the transition finishes as the video ends.
+        context.coordinator.timeObserver = player.addPeriodicTimeObserver(
+            forInterval: CMTime(seconds: 0.1, preferredTimescale: 600),
+            queue: .main
+        ) { [weak player] time in
+            guard let player, let item = player.currentItem else { return }
+            guard !coord.isOutgoing, !coord.transitionTriggered, !coord.isPaused else { return }
+            let duration = item.duration.seconds
+            guard duration.isFinite, duration > 0 else { return }
+            if time.seconds >= duration - leadSec {
+                if transitionHandler(currentSlideId) {
+                    coord.transitionTriggered = true
+                }
+            }
+        }
+
         context.coordinator.endObserver = NotificationCenter.default.addObserver(
             forName: .AVPlayerItemDidPlayToEndTime,
             object: playerItem,
             queue: .main
         ) { _ in
-            coord.hasFinishedPlaying = true
-            guard !coord.isOutgoing else {
+            if coord.isOutgoing || coord.transitionTriggered {
+                coord.hasFinishedPlaying = true
                 player.pause()
                 return
             }
-            onVideoEnded(slideId)
+            if transitionHandler(currentSlideId) {
+                coord.transitionTriggered = true
+                coord.hasFinishedPlaying = true
+                player.pause()
+                return
+            }
+            // Minimum slide duration not reached yet: loop the video.
+            coord.hasFinishedPlaying = false
+            player.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero) { _ in
+                if !coord.isPaused && !coord.isOutgoing {
+                    player.play()
+                }
+            }
         }
 
         if needsOrientationProbe {

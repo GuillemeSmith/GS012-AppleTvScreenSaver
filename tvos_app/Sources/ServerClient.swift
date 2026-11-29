@@ -59,6 +59,7 @@ final class ServerClient: ObservableObject {
     private var backgroundVideoWarmTask: Task<Void, Never>?
     private var minElapsed = false
     private var videoEnded = true
+    private var slideArmedAt = Date()
 
     var normalizedBaseURL: String {
         var trimmed = serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -368,6 +369,20 @@ final class ServerClient: ObservableObject {
         }
     }
 
+    /// Called by the video tile shortly before the video ends (and again at its very end).
+    /// Returns `true` when the next slide transition has been started (the video must NOT loop),
+    /// or `false` when the minimum slide duration is not reached yet (the video must loop).
+    func videoReachedTransitionPoint(slideId: UUID) -> Bool {
+        guard activeSlide?.id == slideId else { return true }
+        if isPaused { return false }
+        let remaining = slideArmedAt.addingTimeInterval(Double(effectivePhotoDurationSec)).timeIntervalSinceNow
+        guard remaining <= SlideTiming.videoLeadSec else { return false }
+        minElapsed = true
+        videoEnded = true
+        showStep(1)
+        return true
+    }
+
     private func scheduleSlideActivation(_ slide: SlideDescriptor, animated: Bool) {
         transitionTask?.cancel()
         photoRotateTask?.cancel()
@@ -399,12 +414,12 @@ final class ServerClient: ObservableObject {
             try? await Task.sleep(nanoseconds: 30_000_000)
             guard !Task.isCancelled else { return }
 
-            withAnimation(.easeInOut(duration: 0.9)) {
+            withAnimation(.easeInOut(duration: SlideTiming.fadeSec)) {
                 self.topDeckOpacity = 1.0
             }
 
             fadeCleanupTask = Task { [weak self] in
-                try? await Task.sleep(nanoseconds: 980_000_000)
+                try? await Task.sleep(nanoseconds: UInt64((SlideTiming.fadeSec + 0.1) * 1_000_000_000))
                 guard let self, !Task.isCancelled else { return }
                 if self.activeDeckIsA {
                     self.deckB = nil
@@ -535,6 +550,7 @@ final class ServerClient: ObservableObject {
         clearSlideTimers()
         minElapsed = false
         videoEnded = !slide.hasVideo
+        slideArmedAt = Date()
         schedulePhotoTickTimer(for: slide)
 
         if slide.hasVideo {

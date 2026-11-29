@@ -560,6 +560,9 @@
         let minElapsed = false;
         let activeVideo = null;
         let videoEnded = true;
+        let transitionStarted = false;
+        const slideStartedAt = Date.now();
+        const remainingMinMs = () => slideStartedAt + durMs - Date.now();
         const photoTileSlots = [];
 
         const maybeAdvance = () => {
@@ -600,8 +603,26 @@
               if (detected !== "unknown") orientationMap.set(item.id, detected);
             };
             vid.onended = () => {
+              // Loop short videos until the minimum slide duration is reached
+              if (!transitionStarted && remainingMinMs() > 150) {
+                try {
+                  vid.currentTime = 0;
+                  vid.play().catch(() => {});
+                  return;
+                } catch {}
+              }
               videoEnded = true;
               maybeAdvance();
+            };
+            vid.ontimeupdate = () => {
+              // Start the crossfade slightly before the end of the video
+              if (transitionStarted || !isFinite(vid.duration) || vid.duration <= 0) return;
+              if (vid.currentTime >= vid.duration - 1.1 && remainingMinMs() <= 1100) {
+                transitionStarted = true;
+                minElapsed = true;
+                videoEnded = true;
+                showStep(1);
+              }
             };
             vid.onerror = () => {
               videoEnded = true;
