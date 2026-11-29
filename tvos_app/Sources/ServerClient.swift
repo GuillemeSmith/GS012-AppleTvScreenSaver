@@ -8,7 +8,9 @@ final class ServerClient: ObservableObject {
 
     @Published var items: [MediaItem] = []
     @Published var settings = SlideshowSettings()
+    @Published var previousSlide: SlideDescriptor?
     @Published var currentSlide: SlideDescriptor?
+    @Published var incomingOpacity: Double = 1.0
     @Published var isLoading = false
     @Published var needsPinAuth = false
     @Published var errorMessage: String?
@@ -22,9 +24,16 @@ final class ServerClient: ObservableObject {
     private var historyIdx: Int = -1
     private var slideCounter: Int = 0
 
+    private var preloadedNextSlide: SlideDescriptor?
+    private var lastLayout: TileLayoutKind?
+    private var lastLeadId: String?
+
     private var syncTimer: Timer?
     private var advanceTimer: Timer?
     private var safetyTimer: Timer?
+    private var transitionTask: Task<Void, Never>?
+    private var fadeCleanupTask: Task<Void, Never>?
+    private var preloadTask: Task<Void, Never>?
     private var minElapsed = false
     private var videoEnded = true
 
@@ -56,6 +65,11 @@ final class ServerClient: ObservableObject {
         return URL(string: "\(normalizedBaseURL)/media/\(encodedId)/\(encodedName)")
     }
 
+    func thumbURL(for item: MediaItem) -> URL? {
+        let encodedId = item.id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? item.id
+        return URL(string: "\(normalizedBaseURL)/api/thumb/\(encodedId)")
+    }
+
     func updateOrientation(for itemId: String, size: CGSize) {
         let detected = MediaOrientation.classify(width: size.width, height: size.height)
         if detected != .unknown {
@@ -85,13 +99,25 @@ final class ServerClient: ObservableObject {
     func stop() {
         syncTimer?.invalidate()
         syncTimer = nil
+        transitionTask?.cancel()
+        transitionTask = nil
+        fadeCleanupTask?.cancel()
+        fadeCleanupTask = nil
+        preloadTask?.cancel()
+        preloadTask = nil
         clearSlideTimers()
     }
 
     func reconnect() {
+        transitionTask?.cancel()
+        fadeCleanupTask?.cancel()
+        preloadTask?.cancel()
         slideHistory.removeAll()
         historyIdx = -1
+        preloadedNextSlide = nil
+        previousSlide = nil
         currentSlide = nil
+        incomingOpacity = 1.0
         clearSlideTimers()
         Task {
             await syncFromServer(forceInitialAdvance: true)
@@ -109,6 +135,8 @@ final class ServerClient: ObservableObject {
 
     func toggleLayoutMode() {
         localLayoutOverride = effectiveLayoutMode == "single" ? "mosaic" : "single"
+        preloadedNextSlide = nil
+        preloadTask?.cancel()
         slideHistory = Array(slideHistory.prefix(max(0, historyIdx + 1)))
         showStep(1)
     }
@@ -197,6 +225,7 @@ final class ServerClient: ObservableObject {
                 buildOrder()
                 slideHistory.removeAll()
                 historyIdx = -1
+                preloadedNextSlide = nil
                 if forceInitialAdvance || !hadSlide {
                     showStep(1)
                 }
@@ -210,28 +239,36 @@ final class ServerClient: ObservableObject {
 
     func showStep(_ step: Int) {
         guard !items.isEmpty else {
+            previousSlide = nil
             currentSlide = nil
             return
         }
         if step < 0 {
             if historyIdx > 0 {
                 historyIdx -= 1
-                activateSlide(slideHistory[historyIdx])
+                scheduleSlideActivation(slideHistory[historyIdx], animated: currentSlide != nil)
             }
             return
         }
         if historyIdx + 1 < slideHistory.count {
             historyIdx += 1
-            activateSlide(slideHistory[historyIdx])
+            scheduleSlideActivation(slideHistory[historyIdx], animated: currentSlide != nil)
             return
         }
-        let nextSlide = composeNextSlide()
+
+        let nextSlide: SlideDescriptor
+        if let buffered = preloadedNextSlide {
+            nextSlide = buffered
+            preloadedNextSlide = nil
+        } else {
+            nextSlide = composeNextSlide()
+        }
         slideHistory.append(nextSlide)
         if slideHistory.count > 30 {
             slideHistory.removeFirst()
         }
         historyIdx = slideHistory.count - 1
-        activateSlide(nextSlide)
+        scheduleSlideActivation(nextSlide, animated: currentSlide != nil)
     }
 
     func notifyVideoEnded(slideId: UUID) {
@@ -245,11 +282,92 @@ final class ServerClient: ObservableObject {
         return !minElapsed
     }
 
-    private func activateSlide(_ slide: SlideDescriptor) {
+    private func scheduleSlideActivation(_ slide: SlideDescriptor, animated: Bool) {
+        transitionTask?.cancel()
+        transitionTask = Task { [weak self] in
+            guard let self else { return }
+            await self.activateSlide(slide, animated: animated)
+        }
+    }
+
+    private func activateSlide(_ slide: SlideDescriptor, animated: Bool) async {
+        fadeCleanupTask?.cancel()
+        fadeCleanupTask = nil
         clearSlideTimers()
-        currentSlide = slide
+
+        if animated {
+            await preloadSlideWithShortBudget(slide, maxMilliseconds: 350)
+        }
+        guard !Task.isCancelled else { return }
+
+        if animated, let prev = currentSlide {
+            previousSlide = prev
+            incomingOpacity = 0.0
+            currentSlide = slide
+            withAnimation(.easeInOut(duration: 1.45)) {
+                incomingOpacity = 1.0
+            }
+            fadeCleanupTask = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 1_550_000_000)
+                guard let self, !Task.isCancelled else { return }
+                self.previousSlide = nil
+            }
+        } else {
+            previousSlide = nil
+            currentSlide = slide
+            incomingOpacity = 1.0
+        }
+
         if !isPaused {
             armTimers(for: slide)
+        }
+
+        if historyIdx == slideHistory.count - 1 {
+            let nextSlide = composeNextSlide()
+            preloadedNextSlide = nextSlide
+            preloadTask?.cancel()
+            preloadTask = Task { [weak self] in
+                guard let self else { return }
+                await self.preloadSlideAssets(nextSlide)
+            }
+        }
+    }
+
+    private func preloadSlideWithShortBudget(_ slide: SlideDescriptor, maxMilliseconds: UInt64) async {
+        await withTaskGroup(of: Void.self) { group in
+            group.addTask { [weak self] in
+                await self?.preloadSlideAssets(slide)
+            }
+            group.addTask {
+                try? await Task.sleep(nanoseconds: maxMilliseconds * 1_000_000)
+            }
+            await group.next()
+            group.cancelAll()
+        }
+    }
+
+    private func preloadSlideAssets(_ slide: SlideDescriptor) async {
+        await withTaskGroup(of: (String, CGSize?).self) { group in
+            for item in slide.tiles {
+                if item.isVideo {
+                    let thumb = thumbURL(for: item)
+                    group.addTask {
+                        _ = await ImageMemoryCache.shared.prefetch(url: thumb, cacheKey: "thumb:\(item.id)")
+                        return (item.id, nil)
+                    }
+                } else {
+                    let url = mediaURL(for: item)
+                    group.addTask {
+                        let img = await ImageMemoryCache.shared.prefetch(url: url, cacheKey: item.id)
+                        return (item.id, img?.size)
+                    }
+                }
+            }
+            for await (itemId, size) in group {
+                if let size {
+                    updateOrientation(for: itemId, size: size)
+                }
+            }
         }
     }
 
@@ -319,16 +437,31 @@ final class ServerClient: ObservableObject {
         return picked
     }
 
+    private func recordComposed(_ slide: SlideDescriptor) -> SlideDescriptor {
+        lastLayout = slide.layout
+        lastLeadId = slide.tiles.first?.id
+        return slide
+    }
+
     private func composeNextSlide() -> SlideDescriptor {
         slideCounter += 1
         if effectiveLayoutMode == "single" || items.count == 1 {
-            let single = peekCandidates(count: 1)
-            return SlideDescriptor(id: UUID(), layout: .heroSingle, tiles: single, variantSeed: slideCounter)
+            var pool = peekCandidates(count: min(items.count, 4))
+            if items.count >= 2, let first = pool.first, first.id == lastLeadId, pool.count > 1 {
+                let alt = pool.remove(at: 1)
+                pool.insert(alt, at: 0)
+            }
+            let single = pool.first.map { [$0] } ?? []
+            return recordComposed(SlideDescriptor(id: UUID(), layout: .heroSingle, tiles: single, variantSeed: slideCounter))
         }
 
         var pool = peekCandidates(count: min(items.count, 10))
+        if items.count >= 2, let first = pool.first, first.id == lastLeadId, pool.count > 1 {
+            let alt = pool.remove(at: 1)
+            pool.insert(alt, at: 0)
+        }
         guard let lead = pool.first else {
-            return SlideDescriptor(id: UUID(), layout: .heroSingle, tiles: [], variantSeed: slideCounter)
+            return recordComposed(SlideDescriptor(id: UUID(), layout: .heroSingle, tiles: [], variantSeed: slideCounter))
         }
 
         let leadOrient = orientation(for: lead)
@@ -345,9 +478,9 @@ final class ServerClient: ObservableObject {
             let allow: (MediaItem) -> Bool = { !(videoUsed && $0.isVideo) }
             var picked: MediaItem?
             if prefer == .portrait {
-                picked = take { allow($0) && self.orientation(for: $0) == .portrait }
+                picked = take(where: { allow($0) && self.orientation(for: $0) == .portrait })
             } else if prefer == .landscape {
-                picked = take { allow($0) && self.orientation(for: $0) != .portrait }
+                picked = take(where: { allow($0) && self.orientation(for: $0) != .portrait })
             }
             if picked == nil {
                 picked = take(where: allow)
@@ -358,53 +491,66 @@ final class ServerClient: ObservableObject {
             return picked
         }
 
-        if leadOrient == .landscape && slideCounter % 5 == 0 {
-            if let solo = pickTile(prefer: .landscape) {
-                return SlideDescriptor(id: UUID(), layout: .heroSingle, tiles: [solo], variantSeed: slideCounter)
+        // Small library variety: never repeat the same layout twice in a row when alternatives exist
+        if items.count == 2 {
+            if lastLayout == .duoPortrait {
+                if let solo = pickTile(prefer: nil) {
+                    return recordComposed(SlideDescriptor(id: UUID(), layout: .heroSingle, tiles: [solo], variantSeed: slideCounter))
+                }
+            }
+            let duo = [pickTile(prefer: nil), pickTile(prefer: nil)].compactMap { $0 }
+            if duo.count == 2 {
+                return recordComposed(SlideDescriptor(id: UUID(), layout: .duoPortrait, tiles: duo, variantSeed: slideCounter))
+            }
+            return recordComposed(SlideDescriptor(id: UUID(), layout: .heroSingle, tiles: duo, variantSeed: slideCounter))
+        }
+
+        if (leadOrient == .landscape && slideCounter % 5 == 0) || (items.count <= 6 && lastLayout != .heroSingle && slideCounter % 4 == 0) {
+            if let solo = pickTile(prefer: nil) {
+                return recordComposed(SlideDescriptor(id: UUID(), layout: .heroSingle, tiles: [solo], variantSeed: slideCounter))
             }
         }
 
         if leadOrient == .portrait || portraitCount >= 3 {
-            if portraitCount >= 3 && (slideCounter % 3 != 0 || landscapeCount < 2) {
+            if portraitCount >= 3 && lastLayout != .trioPortrait && (slideCounter % 3 != 0 || landscapeCount < 2) {
                 let trio = (0..<3).compactMap { _ in pickTile(prefer: .portrait) }
                 if trio.count == 3 {
-                    return SlideDescriptor(id: UUID(), layout: .trioPortrait, tiles: trio, variantSeed: slideCounter)
+                    return recordComposed(SlideDescriptor(id: UUID(), layout: .trioPortrait, tiles: trio, variantSeed: slideCounter))
                 }
                 if trio.count == 2 {
-                    return SlideDescriptor(id: UUID(), layout: .duoPortrait, tiles: trio, variantSeed: slideCounter)
+                    return recordComposed(SlideDescriptor(id: UUID(), layout: .duoPortrait, tiles: trio, variantSeed: slideCounter))
                 }
-                return SlideDescriptor(id: UUID(), layout: .heroSingle, tiles: trio, variantSeed: slideCounter)
+                return recordComposed(SlideDescriptor(id: UUID(), layout: .heroSingle, tiles: trio, variantSeed: slideCounter))
             }
             if portraitCount >= 1 && landscapeCount >= 2 {
                 let p = pickTile(prefer: .portrait)
                 let l1 = pickTile(prefer: .landscape)
                 let l2 = pickTile(prefer: .landscape)
                 if let p, let l1, let l2 {
-                    if slideCounter % 2 == 0 {
-                        return SlideDescriptor(id: UUID(), layout: .bentoLeft, tiles: [p, l1, l2], variantSeed: slideCounter)
-                    } else {
-                        return SlideDescriptor(id: UUID(), layout: .bentoRight, tiles: [l1, l2, p], variantSeed: slideCounter)
+                    if lastLayout == .bentoLeft || (lastLayout != .bentoRight && slideCounter % 2 != 0) {
+                        return recordComposed(SlideDescriptor(id: UUID(), layout: .bentoRight, tiles: [l1, l2, p], variantSeed: slideCounter))
                     }
+                    return recordComposed(SlideDescriptor(id: UUID(), layout: .bentoLeft, tiles: [p, l1, l2], variantSeed: slideCounter))
                 }
                 let avail = [p, l1, l2].compactMap { $0 }
                 if avail.count == 2 {
-                    return SlideDescriptor(id: UUID(), layout: .duoPortrait, tiles: avail, variantSeed: slideCounter)
+                    return recordComposed(SlideDescriptor(id: UUID(), layout: .duoPortrait, tiles: avail, variantSeed: slideCounter))
                 }
-                return SlideDescriptor(id: UUID(), layout: .heroSingle, tiles: avail, variantSeed: slideCounter)
+                return recordComposed(SlideDescriptor(id: UUID(), layout: .heroSingle, tiles: avail, variantSeed: slideCounter))
             }
-            if portraitCount >= 2 {
+            if portraitCount >= 2 && lastLayout != .duoPortrait {
                 let duo = [pickTile(prefer: .portrait), pickTile(prefer: .portrait)].compactMap { $0 }
                 if duo.count == 2 {
-                    return SlideDescriptor(id: UUID(), layout: .duoPortrait, tiles: duo, variantSeed: slideCounter)
+                    return recordComposed(SlideDescriptor(id: UUID(), layout: .duoPortrait, tiles: duo, variantSeed: slideCounter))
                 }
-                return SlideDescriptor(id: UUID(), layout: .heroSingle, tiles: duo, variantSeed: slideCounter)
+                return recordComposed(SlideDescriptor(id: UUID(), layout: .heroSingle, tiles: duo, variantSeed: slideCounter))
             }
         }
 
-        if pool.count >= 4 && slideCounter % 2 == 0 {
+        if pool.count >= 4 && lastLayout != .grid2x2 && slideCounter % 2 == 0 {
             let quad = (0..<4).compactMap { _ in pickTile(prefer: .landscape) }
             if quad.count == 4 {
-                return SlideDescriptor(id: UUID(), layout: .grid2x2, tiles: quad, variantSeed: slideCounter)
+                return recordComposed(SlideDescriptor(id: UUID(), layout: .grid2x2, tiles: quad, variantSeed: slideCounter))
             }
         }
 
@@ -413,26 +559,27 @@ final class ServerClient: ObservableObject {
             let t2 = pickTile(prefer: .landscape)
             let t3 = pickTile(prefer: .landscape)
             if let t1, let t2, let t3 {
-                return slideCounter % 2 == 0
-                    ? SlideDescriptor(id: UUID(), layout: .bentoLeft, tiles: [t1, t2, t3], variantSeed: slideCounter)
-                    : SlideDescriptor(id: UUID(), layout: .bentoRight, tiles: [t2, t3, t1], variantSeed: slideCounter)
+                if lastLayout == .bentoLeft || (lastLayout != .bentoRight && slideCounter % 2 != 0) {
+                    return recordComposed(SlideDescriptor(id: UUID(), layout: .bentoRight, tiles: [t2, t3, t1], variantSeed: slideCounter))
+                }
+                return recordComposed(SlideDescriptor(id: UUID(), layout: .bentoLeft, tiles: [t1, t2, t3], variantSeed: slideCounter))
             }
             let avail = [t1, t2, t3].compactMap { $0 }
             if avail.count >= 2 {
-                return SlideDescriptor(id: UUID(), layout: .duoPortrait, tiles: Array(avail.prefix(2)), variantSeed: slideCounter)
+                return recordComposed(SlideDescriptor(id: UUID(), layout: .duoPortrait, tiles: Array(avail.prefix(2)), variantSeed: slideCounter))
             }
-            return SlideDescriptor(id: UUID(), layout: .heroSingle, tiles: avail, variantSeed: slideCounter)
+            return recordComposed(SlideDescriptor(id: UUID(), layout: .heroSingle, tiles: avail, variantSeed: slideCounter))
         }
 
-        if pool.count >= 2 {
+        if pool.count >= 2 && lastLayout != .duoPortrait {
             let avail = [pickTile(prefer: nil), pickTile(prefer: nil)].compactMap { $0 }
             if avail.count == 2 {
-                return SlideDescriptor(id: UUID(), layout: .duoPortrait, tiles: avail, variantSeed: slideCounter)
+                return recordComposed(SlideDescriptor(id: UUID(), layout: .duoPortrait, tiles: avail, variantSeed: slideCounter))
             }
-            return SlideDescriptor(id: UUID(), layout: .heroSingle, tiles: avail, variantSeed: slideCounter)
+            return recordComposed(SlideDescriptor(id: UUID(), layout: .heroSingle, tiles: avail, variantSeed: slideCounter))
         }
 
         let solo = [pickTile(prefer: nil)].compactMap { $0 }
-        return SlideDescriptor(id: UUID(), layout: .heroSingle, tiles: solo, variantSeed: slideCounter)
+        return recordComposed(SlideDescriptor(id: UUID(), layout: .heroSingle, tiles: solo, variantSeed: slideCounter))
     }
 }

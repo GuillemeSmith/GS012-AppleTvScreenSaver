@@ -1,13 +1,27 @@
 import SwiftUI
 import UIKit
 
+private enum SettingsFocus: Hashable {
+    case serverField
+    case layout
+    case mute
+    case pause
+    case save
+    case next
+    case close
+}
+
 struct SlideshowView: View {
     @EnvironmentObject private var client: ServerClient
+    @Environment(\.scenePhase) private var scenePhase
+
     @State private var showOverlay = false
     @State private var serverInput = ""
     @State private var pinInput = ""
     @State private var now = Date()
-    @FocusState private var stageFocused: Bool
+    @State private var showRemoteHint = false
+    @State private var hintTask: Task<Void, Never>?
+    @FocusState private var focusedSetting: SettingsFocus?
 
     private let clockTimer = Timer.publish(every: 10, on: .main, in: .common).autoconnect()
 
@@ -18,12 +32,21 @@ struct SlideshowView: View {
 
             if client.needsPinAuth {
                 pinPromptView
-            } else if let slide = client.currentSlide, !slide.tiles.isEmpty {
-                SlideCanvasView(slide: slide)
-                    .id(slide.id)
-                    .transition(.opacity)
-                    .animation(.easeInOut(duration: 1.0), value: slide.id)
-                    .ignoresSafeArea()
+            } else if client.currentSlide != nil {
+                ZStack {
+                    if let prev = client.previousSlide, !prev.tiles.isEmpty {
+                        SlideCanvasView(slide: prev, isOutgoing: true)
+                            .id(prev.id)
+                            .ignoresSafeArea()
+                    }
+                    if let curr = client.currentSlide, !curr.tiles.isEmpty {
+                        SlideCanvasView(slide: curr, isOutgoing: false)
+                            .id(curr.id)
+                            .opacity(client.incomingOpacity)
+                            .ignoresSafeArea()
+                    }
+                }
+                .ignoresSafeArea()
             } else {
                 emptyOrErrorView
             }
@@ -37,8 +60,17 @@ struct SlideshowView: View {
                             .foregroundColor(.white)
                             .shadow(color: .black.opacity(0.85), radius: 14, x: 0, y: 2)
                         Spacer()
+                        if showRemoteHint && !showOverlay {
+                            Text("Clic central : Réglages • ◀ ▶ : Naviguer • Retour : Quitter")
+                                .font(.caption)
+                                .foregroundColor(.white.opacity(0.88))
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 9)
+                                .background(.ultraThinMaterial, in: Capsule())
+                                .transition(.opacity)
+                        }
                     }
-                    .padding(.leading, 48)
+                    .padding(.horizontal, 48)
                     .padding(.bottom, 36)
                 }
                 .allowsHitTesting(false)
@@ -57,43 +89,27 @@ struct SlideshowView: View {
                     .padding(32)
                     Spacer()
                 }
+                .allowsHitTesting(false)
+            }
+
+            if !showOverlay && !client.needsPinAuth && client.currentSlide != nil {
+                RemoteInputCatcher(
+                    onOpenSettings: {
+                        serverInput = client.serverURL
+                        showOverlay = true
+                    },
+                    onTogglePause: {
+                        client.togglePause()
+                    },
+                    onStep: { step in
+                        client.showStep(step)
+                    }
+                )
+                .ignoresSafeArea()
             }
 
             if showOverlay {
                 settingsOverlay
-            }
-        }
-        .focusable(!showOverlay && !client.needsPinAuth)
-        .focused($stageFocused)
-        .onChange(of: showOverlay) { open in
-            if !open && !client.needsPinAuth {
-                stageFocused = true
-            }
-        }
-        .onMoveCommand { direction in
-            guard !showOverlay, !client.needsPinAuth else { return }
-            switch direction {
-            case .left:
-                client.showStep(-1)
-            case .right:
-                client.showStep(1)
-            case .up, .down:
-                serverInput = client.serverURL
-                showOverlay = true
-            @unknown default:
-                break
-            }
-        }
-        .onPlayPauseCommand {
-            guard !showOverlay, !client.needsPinAuth else { return }
-            client.togglePause()
-        }
-        .onExitCommand {
-            if showOverlay {
-                showOverlay = false
-            } else {
-                serverInput = client.serverURL
-                showOverlay = true
             }
         }
         .onReceive(clockTimer) { tick in
@@ -102,12 +118,42 @@ struct SlideshowView: View {
         .onAppear {
             UIApplication.shared.isIdleTimerDisabled = true
             serverInput = client.serverURL
-            stageFocused = true
             client.start()
+            flashRemoteHint()
         }
         .onDisappear {
             UIApplication.shared.isIdleTimerDisabled = false
+            hintTask?.cancel()
             client.stop()
+        }
+        .onChange(of: scenePhase) { phase in
+            switch phase {
+            case .active:
+                UIApplication.shared.isIdleTimerDisabled = true
+                client.start()
+                flashRemoteHint()
+            case .inactive, .background:
+                UIApplication.shared.isIdleTimerDisabled = false
+                client.stop()
+            @unknown default:
+                break
+            }
+        }
+    }
+
+    private func flashRemoteHint() {
+        hintTask?.cancel()
+        withAnimation(.easeInOut(duration: 0.35)) {
+            showRemoteHint = true
+        }
+        hintTask = Task {
+            try? await Task.sleep(nanoseconds: 6_000_000_000)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                withAnimation(.easeInOut(duration: 0.5)) {
+                    showRemoteHint = false
+                }
+            }
         }
     }
 
@@ -177,7 +223,7 @@ struct SlideshowView: View {
 
     private var settingsOverlay: some View {
         ZStack {
-            Color.black.opacity(0.72)
+            Color.black.opacity(0.76)
                 .ignoresSafeArea()
 
             VStack(spacing: 26) {
@@ -190,18 +236,24 @@ struct SlideshowView: View {
                         .foregroundColor(.secondary)
                     TextField("http://homeassistant.local:8090", text: $serverInput)
                         .frame(width: 720)
+                        .focused($focusedSetting, equals: .serverField)
                 }
 
                 HStack(spacing: 18) {
                     Button(client.effectiveLayoutMode == "single" ? "Mode : Solo (Passer en Mosaïque)" : "Mode : Mosaïque (Passer en Solo)") {
                         client.toggleLayoutMode()
                     }
+                    .focused($focusedSetting, equals: .layout)
+
                     Button(client.effectiveMuted ? "Son : Muet (Activer)" : "Son : Activé (Couper)") {
                         client.toggleMute()
                     }
+                    .focused($focusedSetting, equals: .mute)
+
                     Button(client.isPaused ? "Reprendre" : "Mettre en pause") {
                         client.togglePause()
                     }
+                    .focused($focusedSetting, equals: .pause)
                 }
 
                 HStack(spacing: 18) {
@@ -210,16 +262,21 @@ struct SlideshowView: View {
                         showOverlay = false
                         client.reconnect()
                     }
+                    .focused($focusedSetting, equals: .save)
+
                     Button("Suivant ⏭") {
                         showOverlay = false
                         client.showStep(1)
                     }
+                    .focused($focusedSetting, equals: .next)
+
                     Button("Fermer") {
                         showOverlay = false
                     }
+                    .focused($focusedSetting, equals: .close)
                 }
 
-                Text("Télécommande : Gauche / Droite = Précédent / Suivant • Play/Pause = Pause • Menu = Réglages")
+                Text("Clic central = Réglages • Gauche/Droite = Précédent/Suivant • Play/Pause = Pause • Menu/Retour = Quitter l'app")
                     .font(.footnote)
                     .foregroundColor(.secondary)
             }
@@ -230,12 +287,21 @@ struct SlideshowView: View {
                     .stroke(Color.white.opacity(0.15), lineWidth: 1)
             )
         }
+        .onAppear {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                focusedSetting = client.currentSlide == nil ? .save : .close
+            }
+        }
+        .onExitCommand {
+            showOverlay = false
+        }
     }
 }
 
 private struct SlideCanvasView: View {
     @EnvironmentObject private var client: ServerClient
     let slide: SlideDescriptor
+    let isOutgoing: Bool
 
     private let spacing: CGFloat = 12
     private let corner: CGFloat = 18
@@ -348,12 +414,15 @@ private struct SlideCanvasView: View {
     private func tileView(item: MediaItem, index: Int, isHero: Bool) -> some View {
         let url = client.mediaURL(for: item)
         if item.isVideo, let videoURL = url {
-            VideoTileView(
-                url: videoURL,
+            VideoTileBoxView(
+                item: item,
+                videoURL: videoURL,
+                thumbURL: client.thumbURL(for: item),
                 slideId: slide.id,
                 isHero: isHero,
                 isMuted: client.effectiveMuted,
                 isPaused: client.isPaused,
+                isOutgoing: isOutgoing,
                 onOrientationDetected: { size in
                     client.updateOrientation(for: item.id, size: size)
                 },
@@ -370,7 +439,9 @@ private struct SlideCanvasView: View {
                 url: url,
                 isHero: isHero,
                 kenBurnsSeed: slide.variantSeed + index,
+                slideDurationSec: client.settings.photo_duration_sec,
                 isPaused: client.isPaused,
+                isOutgoing: isOutgoing,
                 onOrientationDetected: { size in
                     client.updateOrientation(for: item.id, size: size)
                 }
