@@ -350,7 +350,7 @@ final class ServerClient: ObservableObject {
                 picked = take { allow($0) && self.orientation(for: $0) != .portrait }
             }
             if picked == nil {
-                picked = take(allow)
+                picked = take(where: allow)
             }
             if let p = picked, p.isVideo {
                 videoUsed = true
