@@ -15,6 +15,12 @@
       .join("|");
   }
 
+  function isHeicItem(item) {
+    const mime = (item && item.mime_type ? item.mime_type : "").toLowerCase();
+    const name = item && item.name ? item.name : "";
+    return mime === "image/heic" || mime === "image/heif" || /\.(heic|heif|hif)$/i.test(name);
+  }
+
   function formatBytes(bytes) {
     if (!bytes || bytes <= 0) return "0 o";
     const units = ["o", "Ko", "Mo", "Go", "To"];
@@ -189,8 +195,24 @@
         const img = document.createElement("img");
         img.loading = "lazy";
         img.alt = item.name;
-        img.src = `/api/thumb/${encodeURIComponent(item.id)}`;
+        const baseThumb = `/api/thumb/${encodeURIComponent(item.id)}?size=480`;
+        let retriedHeic = false;
+        img.src = baseThumb;
         img.onerror = () => {
+          if (isHeicItem(item)) {
+            if (!retriedHeic) {
+              retriedHeic = true;
+              setTimeout(() => {
+                img.src = `${baseThumb}&t=${Date.now()}`;
+              }, 1500);
+              return;
+            }
+            const ph = document.createElement("div");
+            ph.className = "video-placeholder";
+            ph.textContent = "🖼️";
+            img.replaceWith(ph);
+            return;
+          }
           img.onerror = null;
           img.src = `/media/${encodeURIComponent(item.id)}`;
         };
@@ -242,17 +264,17 @@
   function openLightbox(item) {
     const container = $("lightbox-content");
     container.innerHTML = "";
-    const url = `/media/${encodeURIComponent(item.id)}/${encodeURIComponent(item.name)}`;
+    const mediaUrl = `/media/${encodeURIComponent(item.id)}/${encodeURIComponent(item.name)}`;
     if (item.kind === "video") {
       const vid = document.createElement("video");
-      vid.src = url;
+      vid.src = mediaUrl;
       vid.controls = true;
       vid.autoplay = true;
       vid.playsInline = true;
       container.appendChild(vid);
     } else {
       const img = document.createElement("img");
-      img.src = url;
+      img.src = isHeicItem(item) ? `/api/thumb/${encodeURIComponent(item.id)}?size=2048` : mediaUrl;
       img.alt = item.name;
       container.appendChild(img);
     }

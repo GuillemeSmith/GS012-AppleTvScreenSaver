@@ -29,6 +29,7 @@ IMAGE_EXTENSIONS = {
     ".bmp",
     ".heic",
     ".heif",
+    ".hif",
     ".avif",
 }
 
@@ -79,6 +80,7 @@ def register_mime_types() -> None:
     extra = {
         ".heic": "image/heic",
         ".heif": "image/heif",
+        ".hif": "image/heif",
         ".webp": "image/webp",
         ".avif": "image/avif",
         ".mov": "video/quicktime",
@@ -115,6 +117,27 @@ def extract_drive_folder_id(spec: str) -> str | None:
     if " " not in raw and "/" not in raw and re.fullmatch(r"[A-Za-z0-9_-]{25,}", raw):
         return raw
     return None
+
+
+def _resize_drive_thumb_url(link: str, size: int = 480) -> str:
+    """Resize a Google Drive thumbnailLink (e.g. =s220 -> =s480 or =s2048)."""
+    clamped = max(220, min(2160, int(size or 480)))
+    raw = (link or "").strip()
+    if not raw:
+        return raw
+    parsed = urllib.parse.urlsplit(raw)
+    host = (parsed.netloc or "").lower()
+    if "drive.google.com" in host and "/thumbnail" in parsed.path:
+        q = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+        q["sz"] = [f"w{clamped}"]
+        new_query = urllib.parse.urlencode(q, doseq=True)
+        return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, parsed.path, new_query, parsed.fragment))
+    updated = re.sub(r"=[swh]\d+[^/&?]*$", f"=s{clamped}", raw)
+    if updated != raw:
+        return updated
+    if "googleusercontent.com" in host and not parsed.query:
+        return f"{raw}=s{clamped}"
+    return raw
 
 
 def _extract_media_dimensions(file_obj: dict[str, Any], kind: str) -> tuple[int, int, str]:
@@ -936,36 +959,93 @@ class GoogleDriveStorageBackend:
 
         return status, out_headers, chunk_iter()
 
-    def get_thumbnail(self, item_id: str) -> tuple[bytes, str] | None:
+    def _fetch_fresh_thumb_link(self, item_id: str, wait_if_missing: bool = False) -> str | None:
+        token = self._get_access_token()
+        headers = {"Authorization": f"Bearer {token}"}
+        qs = urllib.parse.urlencode({"fields": "thumbnailLink", "supportsAllDrives": "true"})
+        url = f"https://www.googleapis.com/drive/v3/files/{urllib.parse.quote(item_id)}?{qs}"
+
+        for attempt in range(2 if wait_if_missing else 1):
+            status, data = self._http_json("GET", url, headers=headers, timeout=15)
+            if status == 200 and data.get("thumbnailLink"):
+                fresh = str(data["thumbnailLink"])
+                with self._cache_lock:
+                    self._thumb_links[item_id] = fresh
+                return fresh
+            if wait_if_missing and attempt == 0:
+                time.sleep(1.2)
+        return None
+
+    def _download_thumb_bytes(self, url: str) -> tuple[bytes, str] | None:
+        if not url:
+            return None
+        host = (urllib.parse.urlsplit(url).netloc or "").lower()
+        needs_auth = any(
+            host == d or host.endswith(f".{d}")
+            for d in ("googleusercontent.com", "googleapis.com", "google.com")
+        )
+        token = self._get_access_token() if needs_auth else None
+
+        def _fetch(with_auth: bool) -> tuple[bytes, str] | None:
+            req = urllib.request.Request(url)
+            if with_auth and token:
+                req.add_header("Authorization", f"Bearer {token}")
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                data = resp.read()
+                mime = resp.getheader("Content-Type") or "image/jpeg"
+                if not data:
+                    return None
+                return data, mime
+
+        try:
+            return _fetch(with_auth=needs_auth)
+        except urllib.error.HTTPError as err:
+            if needs_auth and err.code in (400, 401, 403):
+                try:
+                    return _fetch(with_auth=False)
+                except Exception:
+                    return None
+            return None
+        except Exception:
+            return None
+
+    def get_thumbnail(self, item_id: str, size: int = 480) -> tuple[bytes, str] | None:
+        req_size = max(220, min(2160, int(size or 480)))
+        cache_key = f"{item_id}:{req_size}"
+
         with self._cache_lock:
-            cached = self._thumb_cache.get(item_id)
+            cached = self._thumb_cache.get(cache_key)
             if cached:
-                self._thumb_cache.move_to_end(item_id)
+                self._thumb_cache.move_to_end(cache_key)
                 return cached
             link = self._thumb_links.get(item_id)
 
         if not link:
-            self.list_items()
-            with self._cache_lock:
-                link = self._thumb_links.get(item_id)
+            try:
+                link = self._fetch_fresh_thumb_link(item_id, wait_if_missing=True)
+            except Exception:
+                link = None
         if not link:
             return None
 
-        try:
-            req = urllib.request.Request(link)
-            if "googleapis.com" in link:
-                req.add_header("Authorization", f"Bearer {self._get_access_token()}")
-            with urllib.request.urlopen(req, timeout=15) as resp:
-                data = resp.read()
-                mime = resp.getheader("Content-Type") or "image/jpeg"
-        except Exception:
+        result = self._download_thumb_bytes(_resize_drive_thumb_url(link, req_size))
+        if result is None:
+            try:
+                fresh = self._fetch_fresh_thumb_link(item_id, wait_if_missing=False)
+            except Exception:
+                fresh = None
+            if fresh:
+                result = self._download_thumb_bytes(_resize_drive_thumb_url(fresh, req_size))
+        if not result:
             return None
 
-        with self._cache_lock:
-            self._thumb_cache[item_id] = (data, mime)
-            self._thumb_cache.move_to_end(item_id)
-            while len(self._thumb_cache) > 120:
-                self._thumb_cache.popitem(last=False)
+        data, mime = result
+        if req_size <= 600:
+            with self._cache_lock:
+                self._thumb_cache[cache_key] = (data, mime)
+                self._thumb_cache.move_to_end(cache_key)
+                while len(self._thumb_cache) > 120:
+                    self._thumb_cache.popitem(last=False)
         return data, mime
 
     def delete(self, item_id: str) -> bool:
@@ -985,6 +1065,9 @@ class GoogleDriveStorageBackend:
         if status in (200, 204):
             self.invalidate_cache()
             with self._cache_lock:
-                self._thumb_cache.pop(item_id, None)
+                self._thumb_links.pop(item_id, None)
+                stale_keys = [k for k in self._thumb_cache if k == item_id or k.startswith(f"{item_id}:")]
+                for k in stale_keys:
+                    self._thumb_cache.pop(k, None)
             return True
         return False

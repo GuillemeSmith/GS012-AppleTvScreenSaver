@@ -751,7 +751,11 @@ class LANOnlyMediaHandler(BaseHTTPRequestHandler):
                 self._send_bytes(HTTPStatus.NOT_FOUND, b"No thumbnail", "text/plain", head_only=head_only)
                 return
             item_id = urllib.parse.unquote(path[len("/api/thumb/") :]).split("/")[0]
-            res = backend.get_thumbnail(item_id)
+            try:
+                req_size = max(220, min(2160, int((qs.get("size") or ["480"])[0])))
+            except (TypeError, ValueError):
+                req_size = 480
+            res = backend.get_thumbnail(item_id, size=req_size)
             if res:
                 data, mime = res
                 self._send_bytes(HTTPStatus.OK, data, mime, {"Cache-Control": "private, max-age=3600"}, head_only=head_only)

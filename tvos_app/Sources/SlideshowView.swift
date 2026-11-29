@@ -450,6 +450,7 @@ private struct SlideCanvasView: View {
             PhotoTileView(
                 item: item,
                 url: url,
+                fallbackThumbURL: client.thumbURL(for: item, size: 2048),
                 directDriveToken: client.activeDirectDriveToken,
                 isHero: isHero,
                 kenBurnsSeed: slide.variantSeed + index,

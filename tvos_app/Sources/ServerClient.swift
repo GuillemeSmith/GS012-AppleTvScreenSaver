@@ -92,9 +92,9 @@ final class ServerClient: ObservableObject {
         return URL(string: "\(normalizedBaseURL)/media/\(encodedId)/\(encodedName)")
     }
 
-    func thumbURL(for item: MediaItem) -> URL? {
+    func thumbURL(for item: MediaItem, size: Int = 480) -> URL? {
         let encodedId = item.id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? item.id
-        return URL(string: "\(normalizedBaseURL)/api/thumb/\(encodedId)")
+        return URL(string: "\(normalizedBaseURL)/api/thumb/\(encodedId)?size=\(size)")
     }
 
     func updateOrientation(for itemId: String, size: CGSize) {
@@ -473,12 +473,14 @@ final class ServerClient: ObservableObject {
                     }
                 } else {
                     let url = mediaURL(for: item)
+                    let fallbackThumb = thumbURL(for: item, size: 2048)
                     group.addTask {
                         let img = await ImageMemoryCache.shared.prefetch(
                             url: url,
                             cacheKey: item.id,
                             directDriveFileId: token != nil ? item.id : nil,
-                            directDriveToken: token
+                            directDriveToken: token,
+                            fallbackThumbURL: fallbackThumb
                         )
                         return (item.id, img?.size)
                     }
@@ -612,12 +614,14 @@ final class ServerClient: ObservableObject {
         await withTaskGroup(of: (String, CGSize?).self) { group in
             for (_, replacement) in replacements {
                 let url = mediaURL(for: replacement)
+                let fallbackThumb = thumbURL(for: replacement, size: 2048)
                 group.addTask {
                     let img = await ImageMemoryCache.shared.prefetch(
                         url: url,
                         cacheKey: replacement.id,
                         directDriveFileId: token != nil ? replacement.id : nil,
-                        directDriveToken: token
+                        directDriveToken: token,
+                        fallbackThumbURL: fallbackThumb
                     )
                     return (replacement.id, img?.size)
                 }

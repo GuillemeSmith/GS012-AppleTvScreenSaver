@@ -63,7 +63,8 @@ final class ImageMemoryCache {
         url: URL?,
         cacheKey: String,
         directDriveFileId: String? = nil,
-        directDriveToken: String? = nil
+        directDriveToken: String? = nil,
+        fallbackThumbURL: URL? = nil
     ) async -> UIImage? {
         if let existing = get(cacheKey) {
             return existing
@@ -104,10 +105,34 @@ final class ImageMemoryCache {
             }
         }
 
-        guard let data = rawData else { return nil }
         let dirURL = diskDir
         let maxBytes = maxDiskBytes
-        let decoded: UIImage? = await Task.detached(priority: .userInitiated) {
+        var prepared: UIImage?
+        if let data = rawData {
+            prepared = await Self.decodeAndPersist(data: data, to: localDiskURL, dirURL: dirURL, maxBytes: maxBytes)
+        }
+
+        if prepared == nil, let fallbackURL = fallbackThumbURL, fallbackURL != url {
+            if let (thumbData, resp) = try? await URLSession.shared.data(from: fallbackURL),
+               let http = resp as? HTTPURLResponse,
+               http.statusCode == 200,
+               !thumbData.isEmpty {
+                prepared = await Self.decodeAndPersist(data: thumbData, to: localDiskURL, dirURL: dirURL, maxBytes: maxBytes)
+            }
+        }
+
+        guard let finalImage = prepared else { return nil }
+        set(finalImage, for: cacheKey)
+        return finalImage
+    }
+
+    nonisolated private static func decodeAndPersist(
+        data: Data,
+        to localDiskURL: URL,
+        dirURL: URL,
+        maxBytes: Int64
+    ) async -> UIImage? {
+        await Task.detached(priority: .userInitiated) {
             guard let img = Self.decodeDownsampled(data: data, maxPixelSize: 2160) else { return nil }
             if let jpegData = img.jpegData(compressionQuality: 0.88) {
                 let fm = FileManager.default
@@ -117,23 +142,27 @@ final class ImageMemoryCache {
             }
             return img
         }.value
-
-        guard let prepared = decoded else { return nil }
-        set(prepared, for: cacheKey)
-        return prepared
     }
 
     nonisolated private static func decodeDownsampled(data: Data, maxPixelSize: Int) -> UIImage? {
         let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
         if let source = CGImageSourceCreateWithData(data as CFData, sourceOptions as CFDictionary) {
-            let thumbOptions: [CFString: Any] = [
-                kCGImageSourceCreateThumbnailFromImageAlways: true,
-                kCGImageSourceCreateThumbnailWithTransform: true,
-                kCGImageSourceShouldCacheImmediately: true,
-                kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
-            ]
-            if let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOptions as CFDictionary) {
-                return UIImage(cgImage: cgImage)
+            let count = CGImageSourceGetCount(source)
+            if count > 0 {
+                let primary = CGImageSourceGetPrimaryImageIndex(source)
+                let index = (primary >= 0 && primary < count) ? primary : 0
+                let thumbOptions: [CFString: Any] = [
+                    kCGImageSourceCreateThumbnailFromImageAlways: true,
+                    kCGImageSourceCreateThumbnailWithTransform: true,
+                    kCGImageSourceShouldCacheImmediately: true,
+                    kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+                ]
+                if let cgImage = CGImageSourceCreateThumbnailAtIndex(source, index, thumbOptions as CFDictionary) {
+                    return UIImage(cgImage: cgImage)
+                }
+                if let cgImage = CGImageSourceCreateImageAtIndex(source, index, nil) {
+                    return UIImage(cgImage: cgImage)
+                }
             }
         }
         return UIImage(data: data)
@@ -239,6 +268,7 @@ private struct KenBurnsPhotoLayerView: View {
 struct PhotoTileView: View {
     let item: MediaItem
     let url: URL?
+    let fallbackThumbURL: URL?
     let directDriveToken: String?
     let isHero: Bool
     let kenBurnsSeed: Int
@@ -254,6 +284,7 @@ struct PhotoTileView: View {
     init(
         item: MediaItem,
         url: URL?,
+        fallbackThumbURL: URL? = nil,
         directDriveToken: String?,
         isHero: Bool,
         kenBurnsSeed: Int,
@@ -264,6 +295,7 @@ struct PhotoTileView: View {
     ) {
         self.item = item
         self.url = url
+        self.fallbackThumbURL = fallbackThumbURL
         self.directDriveToken = directDriveToken
         self.isHero = isHero
         self.kenBurnsSeed = kenBurnsSeed
@@ -325,7 +357,8 @@ struct PhotoTileView: View {
                 url: url,
                 cacheKey: targetId,
                 directDriveFileId: directDriveToken != nil ? targetId : nil,
-                directDriveToken: directDriveToken
+                directDriveToken: directDriveToken,
+                fallbackThumbURL: fallbackThumbURL
             )
         }
         guard !Task.isCancelled, let loaded = newImage else { return }
