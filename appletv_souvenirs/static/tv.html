@@ -224,6 +224,7 @@
   <script>
     (() => {
       let items = [];
+      let remainingQueue = [];
       let order = [];
       let queueCursor = 0;
       let slideHistory = [];
@@ -236,6 +237,7 @@
       let layoutOverride = null;
       let lastLayout = null;
       let lastLeadId = null;
+      let lastSlideHadVideo = false;
 
       const orientationMap = new Map();
       let settings = {
@@ -275,7 +277,19 @@
         return orientationMap.get(item.id) || item.orientation || "unknown";
       }
 
+      function shuffledCopy(arr) {
+        const copy = arr.slice();
+        if (settings.shuffle) {
+          for (let i = copy.length - 1; i > 0; i--) {
+            const j = Math.floor(Math.random() * (i + 1));
+            [copy[i], copy[j]] = [copy[j], copy[i]];
+          }
+        }
+        return copy;
+      }
+
       function buildOrder() {
+        remainingQueue = shuffledCopy(items);
         order = items.map((_, i) => i);
         if (settings.shuffle) {
           for (let i = order.length - 1; i > 0; i--) {
@@ -338,17 +352,17 @@
 
       function peekCandidates(count) {
         if (!items.length) return [];
-        if (!order.length) buildOrder();
+        const targetCount = Math.min(items.length, count);
+        if (remainingQueue.length < targetCount) {
+          remainingQueue.push(...shuffledCopy(items));
+        }
         const picked = [];
         const seen = new Set();
-        let steps = 0;
-        while (picked.length < count && steps < items.length * 2) {
-          if (queueCursor >= order.length) buildOrder();
-          const candidate = items[order[queueCursor++]];
-          steps++;
-          if (candidate && !seen.has(candidate.id)) {
+        for (const candidate of remainingQueue) {
+          if (!seen.has(candidate.id)) {
             seen.add(candidate.id);
             picked.push(candidate);
+            if (picked.length >= targetCount) break;
           }
         }
         return picked;
@@ -357,6 +371,11 @@
       function recordComposed(desc) {
         lastLayout = desc.layout;
         lastLeadId = desc.tiles[0] ? desc.tiles[0].id : null;
+        lastSlideHadVideo = desc.tiles.some((t) => t.kind === "video");
+        desc.tiles.forEach((used) => {
+          const idx = remainingQueue.findIndex((it) => it.id === used.id);
+          if (idx !== -1) remainingQueue.splice(idx, 1);
+        });
         return desc;
       }
 
@@ -370,26 +389,45 @@
           return recordComposed({ layout: "hero", tiles: pool[0] ? [pool[0]] : [] });
         }
 
-        // Pull a working window of unique items to compose a rich layout
-        const pool = peekCandidates(Math.min(items.length, 10));
+        const totalPhotos = items.filter((it) => it.kind !== "video").length;
+        const totalVideos = items.length - totalPhotos;
+
+        let pool = peekCandidates(Math.min(items.length, 10));
         if (!pool.length) return recordComposed({ layout: "hero", tiles: [] });
         if (items.length >= 2 && pool.length > 1 && pool[0].id === lastLeadId) {
           pool.unshift(pool.splice(1, 1)[0]);
         }
 
-        const lead = pool[0];
+        let allowVideo = false;
+        if (totalPhotos === 0) {
+          allowVideo = true;
+        } else if (totalPhotos >= 2 && lastSlideHadVideo) {
+          allowVideo = false;
+        } else if (totalVideos > 0) {
+          const videoNearFront = pool.slice(0, Math.min(3, pool.length)).some((it) => it.kind === "video");
+          allowVideo = videoNearFront || (totalPhotos <= 3 && slideCounter % 2 === 0);
+        }
+
+        if (!allowVideo && pool.filter((it) => it.kind !== "video").length < Math.min(4, totalPhotos)) {
+          pool = peekCandidates(items.length);
+          if (items.length >= 2 && pool.length > 1 && pool[0].id === lastLeadId) {
+            pool.unshift(pool.splice(1, 1)[0]);
+          }
+        }
+
+        const effectivePool = allowVideo ? pool : pool.filter((it) => it.kind !== "video");
+        const lead = effectivePool[0] || pool[0];
         const leadOrient = getOrientation(lead);
-        const portraitCount = pool.filter((it) => getOrientation(it) === "portrait").length;
-        const landscapeCount = pool.filter((it) => {
+        const portraitCount = effectivePool.filter((it) => getOrientation(it) === "portrait").length;
+        const landscapeCount = effectivePool.filter((it) => {
           const o = getOrientation(it);
           return o === "landscape" || o === "square" || o === "unknown";
         }).length;
 
         const chosen = [];
-        let videoUsed = false;
+        let videoUsed = !allowVideo;
 
         const pickTile = (preferOrient) => {
-          // Allow at most 1 video per mosaic slide
           const allowItem = (it) => !(videoUsed && it.kind === "video");
           let picked = null;
           if (preferOrient === "portrait") {
@@ -406,7 +444,7 @@
           return picked;
         };
 
-        if (items.length === 2) {
+        if (items.length === 2 || effectivePool.length === 2) {
           if (lastLayout === "duo-portrait") {
             const solo = pickTile(null);
             return recordComposed({ layout: "hero", tiles: solo ? [solo] : [] });
@@ -417,7 +455,7 @@
         }
 
         // Periodically show a solo hero for variety (especially in small libraries)
-        if ((leadOrient === "landscape" && slideCounter % 5 === 0) || (items.length <= 6 && lastLayout !== "hero" && slideCounter % 4 === 0)) {
+        if ((leadOrient === "landscape" && slideCounter % 5 === 0) || (effectivePool.length <= 6 && lastLayout !== "hero" && slideCounter % 4 === 0)) {
           chosen.push(pickTile(null));
           return recordComposed({ layout: "hero", tiles: chosen.filter(Boolean) });
         }
@@ -455,7 +493,7 @@
           }
         }
 
-        if (pool.length >= 4 && lastLayout !== "grid-2x2" && slideCounter % 2 === 0) {
+        if (effectivePool.length >= 4 && lastLayout !== "grid-2x2" && slideCounter % 2 === 0) {
           for (let i = 0; i < 4; i++) {
             const t = pickTile("landscape");
             if (t) chosen.push(t);
@@ -463,7 +501,7 @@
           if (chosen.length === 4) return recordComposed({ layout: "grid-2x2", tiles: chosen });
         }
 
-        if (pool.length >= 3) {
+        if (effectivePool.length >= 3) {
           const t1 = pickTile("portrait");
           const t2 = pickTile("landscape");
           const t3 = pickTile("landscape");
@@ -478,7 +516,7 @@
           return recordComposed({ layout: "hero", tiles: avail });
         }
 
-        if (pool.length >= 2 && lastLayout !== "duo-portrait") {
+        if (effectivePool.length >= 2 && lastLayout !== "duo-portrait") {
           const a = pickTile(null);
           const b = pickTile(null);
           const avail = [a, b].filter(Boolean);
@@ -574,7 +612,8 @@
             }
 
             const img = document.createElement("img");
-            img.className = "fg";
+            img.className = `fg kenburns-${(slideCounter + idx) % 4}`;
+            img.style.animationDuration = `${Math.max(2, Number(settings.photo_duration_sec) || 5) + 2}s`;
             img.src = url;
             img.alt = item.name;
             img.onload = () => {
@@ -614,7 +653,8 @@
             const newUrl = `/media/${encodeURIComponent(nextPhoto.id)}/${encodeURIComponent(nextPhoto.name)}`;
             const oldImgs = Array.from(slot.tile.querySelectorAll("img.fg"));
             const nextImg = document.createElement("img");
-            nextImg.className = "fg";
+            nextImg.className = `fg kenburns-${(slideCounter + slot.idx + 1) % 4}`;
+            nextImg.style.animationDuration = `${Math.max(2, Number(settings.photo_duration_sec) || 5) + 2}s`;
             nextImg.style.position = "absolute";
             nextImg.style.inset = "0";
             nextImg.style.opacity = "0";

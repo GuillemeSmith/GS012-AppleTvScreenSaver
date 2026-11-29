@@ -3,9 +3,6 @@ import UIKit
 
 private enum SettingsFocus: Hashable {
     case serverField
-    case photoMinus
-    case photoPlus
-    case photoReset
     case layout
     case mute
     case pause
@@ -246,34 +243,6 @@ struct SlideshowView: View {
                         .focused($focusedSetting, equals: .serverField)
                 }
 
-                VStack(spacing: 8) {
-                    Text("Temps d'affichage des photos (les vidéos jouent toujours jusqu'à la fin)")
-                        .font(.subheadline)
-                        .foregroundColor(.secondary)
-                    HStack(spacing: 18) {
-                        Button("− 1s") {
-                            client.adjustPhotoDuration(delta: -1)
-                        }
-                        .focused($focusedSetting, equals: .photoMinus)
-
-                        Text("\(client.effectivePhotoDurationSec) s par photo")
-                            .font(.title3.bold())
-                            .frame(minWidth: 190)
-
-                        Button("+ 1s") {
-                            client.adjustPhotoDuration(delta: 1)
-                        }
-                        .focused($focusedSetting, equals: .photoPlus)
-
-                        if client.localPhotoDurationOverride > 0 {
-                            Button("Auto (\(max(2, client.settings.photo_duration_sec))s)") {
-                                client.resetPhotoDurationToServer()
-                            }
-                            .focused($focusedSetting, equals: .photoReset)
-                        }
-                    }
-                }
-
                 HStack(spacing: 16) {
                     Button(client.effectiveLayoutMode == "single" ? "Mode : Solo" : "Mode : Mosaïque") {
                         client.toggleLayoutMode()
@@ -483,6 +452,9 @@ private struct SlideCanvasView: View {
                 url: url,
                 directDriveToken: client.activeDirectDriveToken,
                 isHero: isHero,
+                kenBurnsSeed: slide.variantSeed + index,
+                slideDurationSec: client.effectivePhotoDurationSec,
+                isPaused: client.isPaused,
                 isOutgoing: isOutgoing,
                 onOrientationDetected: { size in
                     client.updateOrientation(for: item.id, size: size)

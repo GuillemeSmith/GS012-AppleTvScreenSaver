@@ -5,7 +5,6 @@ import SwiftUI
 final class ServerClient: ObservableObject {
     @AppStorage("server_url") var serverURL: String = "http://homeassistant.local:8090"
     @AppStorage("local_layout_override") var localLayoutOverride: String = ""
-    @AppStorage("local_photo_duration_override") var localPhotoDurationOverride: Int = 0
 
     @Published var items: [MediaItem] = []
     @Published var settings = SlideshowSettings()
@@ -38,8 +37,7 @@ final class ServerClient: ObservableObject {
     }
 
     private var orientationCache: [String: MediaOrientation] = [:]
-    private var order: [Int] = []
-    private var queueCursor: Int = 0
+    private var remainingQueue: [MediaItem] = []
     private var photoOrder: [Int] = []
     private var photoQueueCursor: Int = 0
     private var slideHistory: [SlideDescriptor] = []
@@ -49,6 +47,7 @@ final class ServerClient: ObservableObject {
     private var preloadedNextSlide: SlideDescriptor?
     private var lastLayout: TileLayoutKind?
     private var lastLeadId: String?
+    private var lastSlideHadVideo: Bool = false
 
     private var syncTimer: Timer?
     private var photoTickTimer: Timer?
@@ -84,8 +83,7 @@ final class ServerClient: ObservableObject {
     }
 
     var effectivePhotoDurationSec: Int {
-        let raw = localPhotoDurationOverride > 0 ? localPhotoDurationOverride : settings.photo_duration_sec
-        return max(2, raw)
+        max(2, settings.photo_duration_sec)
     }
 
     func mediaURL(for item: MediaItem) -> URL? {
@@ -189,21 +187,6 @@ final class ServerClient: ObservableObject {
         localMuteOverride = !effectiveMuted
     }
 
-    func adjustPhotoDuration(delta: Int) {
-        let nextVal = max(2, min(60, effectivePhotoDurationSec + delta))
-        localPhotoDurationOverride = nextVal
-        if !isPaused, let current = activeSlide {
-            schedulePhotoTickTimer(for: current)
-        }
-    }
-
-    func resetPhotoDurationToServer() {
-        localPhotoDurationOverride = 0
-        if !isPaused, let current = activeSlide {
-            schedulePhotoTickTimer(for: current)
-        }
-    }
-
     func loginWithPin(_ pin: String) async -> Bool {
         guard let url = URL(string: "\(normalizedBaseURL)/api/auth/login") else { return false }
         var req = URLRequest(url: url)
@@ -254,7 +237,7 @@ final class ServerClient: ObservableObject {
                     if let ss = decoded.slideshow {
                         let prevDur = settings.photo_duration_sec
                         settings = ss
-                        if localPhotoDurationOverride == 0 && prevDur != ss.photo_duration_sec,
+                        if prevDur != ss.photo_duration_sec,
                            !isPaused, let current = activeSlide {
                             schedulePhotoTickTimer(for: current)
                         }
@@ -667,11 +650,7 @@ final class ServerClient: ObservableObject {
     }
 
     private func buildOrder() {
-        order = Array(items.indices)
-        if settings.shuffle {
-            order.shuffle()
-        }
-        queueCursor = 0
+        remainingQueue = settings.shuffle ? items.shuffled() : items
         buildPhotoOrder()
     }
 
@@ -685,19 +664,18 @@ final class ServerClient: ObservableObject {
 
     private func peekCandidates(count: Int) -> [MediaItem] {
         guard !items.isEmpty else { return [] }
-        if order.isEmpty { buildOrder() }
+        let targetCount = min(items.count, count)
+        if remainingQueue.count < targetCount {
+            let batch = settings.shuffle ? items.shuffled() : items
+            remainingQueue.append(contentsOf: batch)
+        }
         var picked: [MediaItem] = []
         var seen = Set<String>()
-        var steps = 0
-        while picked.count < count && steps < items.count * 2 {
-            if queueCursor >= order.count { buildOrder() }
-            let idx = order[queueCursor]
-            queueCursor += 1
-            steps += 1
-            let candidate = items[idx]
+        for candidate in remainingQueue {
             if !seen.contains(candidate.id) {
                 seen.insert(candidate.id)
                 picked.append(candidate)
+                if picked.count >= targetCount { break }
             }
         }
         return picked
@@ -706,6 +684,12 @@ final class ServerClient: ObservableObject {
     private func recordComposed(_ slide: SlideDescriptor) -> SlideDescriptor {
         lastLayout = slide.layout
         lastLeadId = slide.tiles.first?.id
+        lastSlideHadVideo = slide.hasVideo
+        for used in slide.tiles {
+            if let idx = remainingQueue.firstIndex(where: { $0.id == used.id }) {
+                remainingQueue.remove(at: idx)
+            }
+        }
         return slide
     }
 
@@ -721,6 +705,9 @@ final class ServerClient: ObservableObject {
             return recordComposed(SlideDescriptor(id: UUID(), layout: .heroSingle, tiles: single, variantSeed: slideCounter))
         }
 
+        let totalPhotos = items.filter { !$0.isVideo }.count
+        let totalVideos = items.count - totalPhotos
+
         var pool = peekCandidates(count: min(items.count, 10))
         if items.count >= 2, let first = pool.first, first.id == lastLeadId, pool.count > 1 {
             let alt = pool.remove(at: 1)
@@ -730,10 +717,31 @@ final class ServerClient: ObservableObject {
             return recordComposed(SlideDescriptor(id: UUID(), layout: .heroSingle, tiles: [], variantSeed: slideCounter))
         }
 
-        let leadOrient = orientation(for: lead)
-        let portraitCount = pool.filter { orientation(for: $0) == .portrait }.count
-        let landscapeCount = pool.filter { orientation(for: $0) != .portrait }.count
-        var videoUsed = false
+        let allowVideo: Bool
+        if totalPhotos == 0 {
+            allowVideo = true
+        } else if totalPhotos >= 2 && lastSlideHadVideo {
+            allowVideo = false
+        } else if totalVideos > 0 {
+            let videoNearFront = pool.prefix(min(3, pool.count)).contains(where: { $0.isVideo })
+            allowVideo = videoNearFront || (totalPhotos <= 3 && slideCounter % 2 == 0)
+        } else {
+            allowVideo = false
+        }
+
+        if !allowVideo && pool.filter({ !$0.isVideo }).count < min(4, totalPhotos) {
+            pool = peekCandidates(count: items.count)
+            if items.count >= 2, let first = pool.first, first.id == lastLeadId, pool.count > 1 {
+                let alt = pool.remove(at: 1)
+                pool.insert(alt, at: 0)
+            }
+        }
+
+        let effectivePool = allowVideo ? pool : pool.filter { !$0.isVideo }
+        let leadOrient = orientation(for: effectivePool.first ?? lead)
+        let portraitCount = effectivePool.filter { orientation(for: $0) == .portrait }.count
+        let landscapeCount = effectivePool.filter { orientation(for: $0) != .portrait }.count
+        var videoUsed = !allowVideo
 
         func take(where predicate: (MediaItem) -> Bool) -> MediaItem? {
             guard let idx = pool.firstIndex(where: predicate) else { return nil }
@@ -757,7 +765,7 @@ final class ServerClient: ObservableObject {
             return picked
         }
 
-        if items.count == 2 {
+        if items.count == 2 || effectivePool.count == 2 {
             if lastLayout == .duoPortrait {
                 if let solo = pickTile(prefer: nil) {
                     return recordComposed(SlideDescriptor(id: UUID(), layout: .heroSingle, tiles: [solo], variantSeed: slideCounter))
@@ -770,7 +778,7 @@ final class ServerClient: ObservableObject {
             return recordComposed(SlideDescriptor(id: UUID(), layout: .heroSingle, tiles: duo, variantSeed: slideCounter))
         }
 
-        if (leadOrient == .landscape && slideCounter % 5 == 0) || (items.count <= 6 && lastLayout != .heroSingle && slideCounter % 4 == 0) {
+        if (leadOrient == .landscape && slideCounter % 5 == 0) || (effectivePool.count <= 6 && lastLayout != .heroSingle && slideCounter % 4 == 0) {
             if let solo = pickTile(prefer: nil) {
                 return recordComposed(SlideDescriptor(id: UUID(), layout: .heroSingle, tiles: [solo], variantSeed: slideCounter))
             }
@@ -812,14 +820,14 @@ final class ServerClient: ObservableObject {
             }
         }
 
-        if pool.count >= 4 && lastLayout != .grid2x2 && slideCounter % 2 == 0 {
+        if effectivePool.count >= 4 && lastLayout != .grid2x2 && slideCounter % 2 == 0 {
             let quad = (0..<4).compactMap { _ in pickTile(prefer: .landscape) }
             if quad.count == 4 {
                 return recordComposed(SlideDescriptor(id: UUID(), layout: .grid2x2, tiles: quad, variantSeed: slideCounter))
             }
         }
 
-        if pool.count >= 3 {
+        if effectivePool.count >= 3 {
             let t1 = pickTile(prefer: .portrait)
             let t2 = pickTile(prefer: .landscape)
             let t3 = pickTile(prefer: .landscape)
@@ -836,7 +844,7 @@ final class ServerClient: ObservableObject {
             return recordComposed(SlideDescriptor(id: UUID(), layout: .heroSingle, tiles: avail, variantSeed: slideCounter))
         }
 
-        if pool.count >= 2 && lastLayout != .duoPortrait {
+        if effectivePool.count >= 2 && lastLayout != .duoPortrait {
             let avail = [pickTile(prefer: nil), pickTile(prefer: nil)].compactMap { $0 }
             if avail.count == 2 {
                 return recordComposed(SlideDescriptor(id: UUID(), layout: .duoPortrait, tiles: avail, variantSeed: slideCounter))

@@ -148,7 +148,68 @@ private struct PhotoLayerEntry: Identifiable {
     let id = UUID()
     let itemId: String
     let image: UIImage
+    let seed: Int
     var opacity: Double
+}
+
+private struct KenBurnsPhotoLayerView: View {
+    let entry: PhotoLayerEntry
+    let size: CGSize
+    let isHero: Bool
+    let durationSec: Int
+    let isPaused: Bool
+
+    @State private var zoomed = false
+
+    private var animDuration: Double {
+        Double(max(3, durationSec)) + 1.6
+    }
+
+    private var targetOffset: CGSize {
+        switch abs(entry.seed) % 4 {
+        case 0: return CGSize(width: -10, height: -8)
+        case 1: return CGSize(width: 10, height: -6)
+        case 2: return CGSize(width: -8, height: 8)
+        default: return CGSize(width: 8, height: 6)
+        }
+    }
+
+    var body: some View {
+        let isPortrait = entry.image.size.height > entry.image.size.width * 1.05
+        ZStack {
+            if isHero && isPortrait {
+                Image(uiImage: entry.image)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: size.width, height: size.height)
+                    .scaleEffect(1.18)
+                    .blur(radius: 42)
+                    .opacity(0.45)
+                    .clipped()
+            }
+
+            Image(uiImage: entry.image)
+                .resizable()
+                .modifier(TileAspectModifier(fill: !isHero))
+                .frame(width: size.width, height: size.height)
+                .scaleEffect(zoomed ? 1.08 : 1.0)
+                .offset(zoomed ? targetOffset : .zero)
+                .animation(.linear(duration: animDuration), value: zoomed)
+                .clipped()
+        }
+        .onAppear {
+            if !isPaused && !zoomed {
+                DispatchQueue.main.async {
+                    zoomed = true
+                }
+            }
+        }
+        .onChange(of: isPaused) { paused in
+            if !paused && !zoomed {
+                zoomed = true
+            }
+        }
+    }
 }
 
 struct PhotoTileView: View {
@@ -156,10 +217,14 @@ struct PhotoTileView: View {
     let url: URL?
     let directDriveToken: String?
     let isHero: Bool
+    let kenBurnsSeed: Int
+    let slideDurationSec: Int
+    let isPaused: Bool
     let isOutgoing: Bool
     let onOrientationDetected: (CGSize) -> Void
 
     @State private var layers: [PhotoLayerEntry]
+    @State private var layerCounter: Int = 0
     @State private var trimTask: Task<Void, Never>?
 
     init(
@@ -167,6 +232,9 @@ struct PhotoTileView: View {
         url: URL?,
         directDriveToken: String?,
         isHero: Bool,
+        kenBurnsSeed: Int,
+        slideDurationSec: Int,
+        isPaused: Bool,
         isOutgoing: Bool,
         onOrientationDetected: @escaping (CGSize) -> Void
     ) {
@@ -174,10 +242,13 @@ struct PhotoTileView: View {
         self.url = url
         self.directDriveToken = directDriveToken
         self.isHero = isHero
+        self.kenBurnsSeed = kenBurnsSeed
+        self.slideDurationSec = slideDurationSec
+        self.isPaused = isPaused
         self.isOutgoing = isOutgoing
         self.onOrientationDetected = onOrientationDetected
         if let cached = ImageMemoryCache.shared.get(item.id) {
-            _layers = State(initialValue: [PhotoLayerEntry(itemId: item.id, image: cached, opacity: 1.0)])
+            _layers = State(initialValue: [PhotoLayerEntry(itemId: item.id, image: cached, seed: kenBurnsSeed, opacity: 1.0)])
         } else {
             _layers = State(initialValue: [])
         }
@@ -188,8 +259,14 @@ struct PhotoTileView: View {
             ZStack {
                 Color(red: 0.05, green: 0.08, blue: 0.14)
                 ForEach(layers) { layer in
-                    renderedImage(layer.image, size: geo.size)
-                        .opacity(layer.opacity)
+                    KenBurnsPhotoLayerView(
+                        entry: layer,
+                        size: geo.size,
+                        isHero: isHero,
+                        durationSec: slideDurationSec,
+                        isPaused: isPaused
+                    )
+                    .opacity(layer.opacity)
                 }
             }
         }
@@ -204,29 +281,6 @@ struct PhotoTileView: View {
         .onDisappear {
             trimTask?.cancel()
             trimTask = nil
-        }
-    }
-
-    @ViewBuilder
-    private func renderedImage(_ image: UIImage, size: CGSize) -> some View {
-        let isPortrait = image.size.height > image.size.width * 1.05
-        ZStack {
-            if isHero && isPortrait {
-                Image(uiImage: image)
-                    .resizable()
-                    .scaledToFill()
-                    .frame(width: size.width, height: size.height)
-                    .scaleEffect(1.18)
-                    .blur(radius: 42)
-                    .opacity(0.45)
-                    .clipped()
-            }
-
-            Image(uiImage: image)
-                .resizable()
-                .modifier(TileAspectModifier(fill: !isHero))
-                .frame(width: size.width, height: size.height)
-                .clipped()
         }
     }
 
@@ -258,14 +312,16 @@ struct PhotoTileView: View {
 
         if layers.isEmpty {
             await MainActor.run {
-                layers = [PhotoLayerEntry(itemId: targetId, image: loaded, opacity: 1.0)]
+                layers = [PhotoLayerEntry(itemId: targetId, image: loaded, seed: kenBurnsSeed, opacity: 1.0)]
             }
             return
         }
 
-        let incoming = PhotoLayerEntry(itemId: targetId, image: loaded, opacity: 0.0)
+        let nextSeed = kenBurnsSeed + layerCounter + 1
+        let incoming = PhotoLayerEntry(itemId: targetId, image: loaded, seed: nextSeed, opacity: 0.0)
         let incomingId = incoming.id
         await MainActor.run {
+            layerCounter += 1
             trimTask?.cancel()
             if layers.count > 2 {
                 layers = Array(layers.suffix(2))
