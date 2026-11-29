@@ -45,6 +45,13 @@ jobs:
             echo "Error: AppleTVSouvenirs.app not found!"
             exit 1
           fi
+          SHORT_VER=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP_PATH/Info.plist" 2>/dev/null || true)
+          URL_SCHEME=$(/usr/libexec/PlistBuddy -c "Print :CFBundleURLTypes:0:CFBundleURLSchemes:0" "$APP_PATH/Info.plist" 2>/dev/null || true)
+          echo "Built Info.plist CFBundleShortVersionString=$SHORT_VER URLScheme=$URL_SCHEME"
+          if [ "$SHORT_VER" != "1.7.2" ] || [ "$URL_SCHEME" != "souvenirs" ]; then
+            echo "Error: compiled Info.plist missing expected version or souvenirs URL scheme!"
+            exit 1
+          fi
           cp -R "$APP_PATH" Payload/
           zip -r AppleTVSouvenirs.ipa Payload
           rm -rf Payload
