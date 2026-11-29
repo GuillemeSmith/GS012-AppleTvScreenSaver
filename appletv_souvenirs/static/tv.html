@@ -303,13 +303,31 @@
 
       function clearTimers() {
         if (minTimer) {
-          clearTimeout(minTimer);
+          clearInterval(minTimer);
           minTimer = null;
         }
         if (safetyTimer) {
           clearTimeout(safetyTimer);
           safetyTimer = null;
         }
+      }
+
+      function pickReplacementPhoto(desiredOrient, excludedIds, totalPhotos) {
+        const photos = items.filter((it) => it.kind !== "video");
+        if (photos.length <= 1) return null;
+        let fallback = null;
+        const limit = photos.length * 2;
+        for (let i = 0; i < limit; i++) {
+          if (queueCursor >= order.length) buildOrder();
+          const candidate = items[order[queueCursor++]];
+          if (!candidate || candidate.kind === "video") continue;
+          if (totalPhotos > excludedIds.size && excludedIds.has(candidate.id)) continue;
+          if (desiredOrient === "unknown" || getOrientation(candidate) === desiredOrient) {
+            return candidate;
+          }
+          if (!fallback) fallback = candidate;
+        }
+        return fallback;
       }
 
       function takeFromPool(pool, predicate) {
@@ -487,10 +505,11 @@
         nextLayer.className = `slide layout-${descriptor.layout}`;
         nextLayer.innerHTML = "";
 
-        const durMs = Math.max(3, Number(settings.photo_duration_sec) || 8) * 1000;
+        const durMs = Math.max(2, Number(settings.photo_duration_sec) || 5) * 1000;
         let minElapsed = false;
         let activeVideo = null;
         let videoEnded = true;
+        const photoTileSlots = [];
 
         const maybeAdvance = () => {
           if (minElapsed && videoEnded) {
@@ -530,11 +549,6 @@
               if (detected !== "unknown") orientationMap.set(item.id, detected);
             };
             vid.onended = () => {
-              if (!minElapsed) {
-                vid.currentTime = 0;
-                vid.play().catch(() => {});
-                return;
-              }
               videoEnded = true;
               maybeAdvance();
             };
@@ -575,14 +589,50 @@
               }
             };
             tile.appendChild(img);
+            photoTileSlots.push({ tile, idx, item });
           }
 
           nextLayer.appendChild(tile);
         });
 
-        minTimer = setTimeout(() => {
+        minTimer = setInterval(() => {
           minElapsed = true;
-          maybeAdvance();
+          if (!activeVideo || videoEnded) {
+            maybeAdvance();
+            return;
+          }
+          // Rotate only surrounding photo tiles while video keeps playing
+          const allPhotos = items.filter((it) => it.kind !== "video");
+          if (allPhotos.length <= 1 || !photoTileSlots.length) return;
+          const excluded = new Set(descriptor.tiles.map((t) => t.id));
+          photoTileSlots.forEach((slot) => {
+            const nextPhoto = pickReplacementPhoto(getOrientation(slot.item), excluded, allPhotos.length);
+            if (!nextPhoto) return;
+            excluded.add(nextPhoto.id);
+            descriptor.tiles[slot.idx] = nextPhoto;
+            slot.item = nextPhoto;
+            const newUrl = `/media/${encodeURIComponent(nextPhoto.id)}/${encodeURIComponent(nextPhoto.name)}`;
+            const oldImgs = Array.from(slot.tile.querySelectorAll("img.fg"));
+            const nextImg = document.createElement("img");
+            nextImg.className = `fg kenburns-${(slideCounter + slot.idx + 1) % 4}`;
+            nextImg.style.position = "absolute";
+            nextImg.style.inset = "0";
+            nextImg.style.opacity = "0";
+            nextImg.style.transition = "opacity 0.75s ease-in-out";
+            nextImg.alt = nextPhoto.name;
+            nextImg.onload = () => {
+              const detected = classifyDims(nextImg.naturalWidth, nextImg.naturalHeight);
+              if (detected !== "unknown") orientationMap.set(nextPhoto.id, detected);
+              requestAnimationFrame(() => {
+                nextImg.style.opacity = "1";
+              });
+              setTimeout(() => {
+                oldImgs.forEach((el) => el.remove());
+              }, 800);
+            };
+            nextImg.src = newUrl;
+            slot.tile.appendChild(nextImg);
+          });
         }, durMs);
 
         if (activeVideo) {

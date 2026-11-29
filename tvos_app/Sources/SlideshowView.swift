@@ -4,6 +4,7 @@ import UIKit
 private enum SettingsFocus: Hashable {
     case serverField
     case layout
+    case photoSpeed
     case mute
     case pause
     case save
@@ -32,17 +33,20 @@ struct SlideshowView: View {
 
             if client.needsPinAuth {
                 pinPromptView
-            } else if client.currentSlide != nil {
+            } else if client.activeSlide != nil {
                 ZStack {
-                    if let prev = client.previousSlide, !prev.tiles.isEmpty {
-                        SlideCanvasView(slide: prev, isOutgoing: true)
-                            .id(prev.id)
+                    if let slideA = client.deckA, !slideA.tiles.isEmpty {
+                        SlideCanvasView(slide: slideA, isOutgoing: !client.activeDeckIsA)
+                            .id(slideA.id)
+                            .zIndex(client.activeDeckIsA ? 2 : 1)
+                            .opacity(client.activeDeckIsA ? client.topDeckOpacity : 1.0)
                             .ignoresSafeArea()
                     }
-                    if let curr = client.currentSlide, !curr.tiles.isEmpty {
-                        SlideCanvasView(slide: curr, isOutgoing: false)
-                            .id(curr.id)
-                            .opacity(client.incomingOpacity)
+                    if let slideB = client.deckB, !slideB.tiles.isEmpty {
+                        SlideCanvasView(slide: slideB, isOutgoing: client.activeDeckIsA)
+                            .id(slideB.id)
+                            .zIndex(client.activeDeckIsA ? 1 : 2)
+                            .opacity(client.activeDeckIsA ? 1.0 : client.topDeckOpacity)
                             .ignoresSafeArea()
                     }
                 }
@@ -51,7 +55,7 @@ struct SlideshowView: View {
                 emptyOrErrorView
             }
 
-            if client.settings.show_clock && client.currentSlide != nil && !client.needsPinAuth {
+            if client.settings.show_clock && client.activeSlide != nil && !client.needsPinAuth {
                 VStack {
                     Spacer()
                     HStack {
@@ -92,7 +96,7 @@ struct SlideshowView: View {
                 .allowsHitTesting(false)
             }
 
-            if !showOverlay && !client.needsPinAuth && client.currentSlide != nil {
+            if !showOverlay && !client.needsPinAuth && client.activeSlide != nil {
                 RemoteInputCatcher(
                     onOpenSettings: {
                         serverInput = client.serverURL
@@ -221,6 +225,13 @@ struct SlideshowView: View {
         .padding(40)
     }
 
+    private var photoSpeedLabel: String {
+        if client.localPhotoDurationOverride == 0 {
+            return "Photos : \(max(2, client.settings.photo_duration_sec))s (Serveur)"
+        }
+        return "Photos : \(client.localPhotoDurationOverride)s"
+    }
+
     private var settingsOverlay: some View {
         ZStack {
             Color.black.opacity(0.76)
@@ -239,18 +250,23 @@ struct SlideshowView: View {
                         .focused($focusedSetting, equals: .serverField)
                 }
 
-                HStack(spacing: 18) {
-                    Button(client.effectiveLayoutMode == "single" ? "Mode : Solo (Passer en Mosaïque)" : "Mode : Mosaïque (Passer en Solo)") {
+                HStack(spacing: 16) {
+                    Button(client.effectiveLayoutMode == "single" ? "Mode : Solo" : "Mode : Mosaïque") {
                         client.toggleLayoutMode()
                     }
                     .focused($focusedSetting, equals: .layout)
 
-                    Button(client.effectiveMuted ? "Son : Muet (Activer)" : "Son : Activé (Couper)") {
+                    Button(photoSpeedLabel) {
+                        client.cyclePhotoSpeed()
+                    }
+                    .focused($focusedSetting, equals: .photoSpeed)
+
+                    Button(client.effectiveMuted ? "Son : Muet" : "Son : Activé") {
                         client.toggleMute()
                     }
                     .focused($focusedSetting, equals: .mute)
 
-                    Button(client.isPaused ? "Reprendre" : "Mettre en pause") {
+                    Button(client.isPaused ? "Reprendre" : "Pause") {
                         client.togglePause()
                     }
                     .focused($focusedSetting, equals: .pause)
@@ -289,7 +305,7 @@ struct SlideshowView: View {
         }
         .onAppear {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-                focusedSetting = client.currentSlide == nil ? .save : .close
+                focusedSetting = client.activeSlide == nil ? .save : .close
             }
         }
         .onExitCommand {
@@ -311,102 +327,106 @@ private struct SlideCanvasView: View {
             let w = geo.size.width
             let h = geo.size.height
 
-            switch slide.layout {
-            case .heroSingle:
-                if let first = slide.tiles.first {
-                    tileView(item: first, index: 0, isHero: true)
-                        .frame(width: w, height: h)
-                }
-
-            case .trioPortrait:
-                HStack(spacing: spacing) {
-                    ForEach(Array(slide.tiles.prefix(3).enumerated()), id: \.element.id) { idx, item in
-                        tileView(item: item, index: idx, isHero: false)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            .clipShape(RoundedRectangle(cornerRadius: corner, style: .continuous))
+            Group {
+                switch slide.layout {
+                case .heroSingle:
+                    if let first = slide.tiles.first {
+                        tileView(item: first, index: 0, isHero: true)
+                            .frame(width: w, height: h)
                     }
-                }
-                .padding(spacing)
 
-            case .duoPortrait:
-                HStack(spacing: spacing) {
-                    ForEach(Array(slide.tiles.prefix(2).enumerated()), id: \.element.id) { idx, item in
-                        tileView(item: item, index: idx, isHero: false)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            .clipShape(RoundedRectangle(cornerRadius: corner, style: .continuous))
-                    }
-                }
-                .padding(spacing)
-
-            case .bentoLeft:
-                if slide.tiles.count >= 3 {
-                    let leftW = (w - spacing * 3) * 0.42
-                    let rightW = (w - spacing * 3) * 0.58
+                case .trioPortrait:
                     HStack(spacing: spacing) {
-                        tileView(item: slide.tiles[0], index: 0, isHero: false)
-                            .frame(width: leftW, height: h - spacing * 2)
-                            .clipShape(RoundedRectangle(cornerRadius: corner, style: .continuous))
-
-                        VStack(spacing: spacing) {
-                            tileView(item: slide.tiles[1], index: 1, isHero: false)
-                                .frame(width: rightW)
-                                .frame(maxHeight: .infinity)
-                                .clipShape(RoundedRectangle(cornerRadius: corner, style: .continuous))
-                            tileView(item: slide.tiles[2], index: 2, isHero: false)
-                                .frame(width: rightW)
-                                .frame(maxHeight: .infinity)
+                        ForEach(0..<min(3, slide.tiles.count), id: \.self) { idx in
+                            tileView(item: slide.tiles[idx], index: idx, isHero: false)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
                                 .clipShape(RoundedRectangle(cornerRadius: corner, style: .continuous))
                         }
                     }
                     .padding(spacing)
-                }
 
-            case .bentoRight:
-                if slide.tiles.count >= 3 {
-                    let leftW = (w - spacing * 3) * 0.58
-                    let rightW = (w - spacing * 3) * 0.42
+                case .duoPortrait:
                     HStack(spacing: spacing) {
-                        VStack(spacing: spacing) {
-                            tileView(item: slide.tiles[0], index: 0, isHero: false)
-                                .frame(width: leftW)
-                                .frame(maxHeight: .infinity)
-                                .clipShape(RoundedRectangle(cornerRadius: corner, style: .continuous))
-                            tileView(item: slide.tiles[1], index: 1, isHero: false)
-                                .frame(width: leftW)
-                                .frame(maxHeight: .infinity)
+                        ForEach(0..<min(2, slide.tiles.count), id: \.self) { idx in
+                            tileView(item: slide.tiles[idx], index: idx, isHero: false)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
                                 .clipShape(RoundedRectangle(cornerRadius: corner, style: .continuous))
                         }
-
-                        tileView(item: slide.tiles[2], index: 2, isHero: false)
-                            .frame(width: rightW, height: h - spacing * 2)
-                            .clipShape(RoundedRectangle(cornerRadius: corner, style: .continuous))
                     }
                     .padding(spacing)
-                }
 
-            case .grid2x2:
-                if slide.tiles.count >= 4 {
-                    VStack(spacing: spacing) {
+                case .bentoLeft:
+                    if slide.tiles.count >= 3 {
+                        let leftW = (w - spacing * 3) * 0.42
+                        let rightW = (w - spacing * 3) * 0.58
                         HStack(spacing: spacing) {
                             tileView(item: slide.tiles[0], index: 0, isHero: false)
-                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                .frame(width: leftW, height: h - spacing * 2)
                                 .clipShape(RoundedRectangle(cornerRadius: corner, style: .continuous))
-                            tileView(item: slide.tiles[1], index: 1, isHero: false)
-                                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                                .clipShape(RoundedRectangle(cornerRadius: corner, style: .continuous))
+
+                            VStack(spacing: spacing) {
+                                tileView(item: slide.tiles[1], index: 1, isHero: false)
+                                    .frame(width: rightW)
+                                    .frame(maxHeight: .infinity)
+                                    .clipShape(RoundedRectangle(cornerRadius: corner, style: .continuous))
+                                tileView(item: slide.tiles[2], index: 2, isHero: false)
+                                    .frame(width: rightW)
+                                    .frame(maxHeight: .infinity)
+                                    .clipShape(RoundedRectangle(cornerRadius: corner, style: .continuous))
+                            }
                         }
-                        HStack(spacing: spacing) {
-                            tileView(item: slide.tiles[2], index: 2, isHero: false)
-                                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                                .clipShape(RoundedRectangle(cornerRadius: corner, style: .continuous))
-                            tileView(item: slide.tiles[3], index: 3, isHero: false)
-                                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                                .clipShape(RoundedRectangle(cornerRadius: corner, style: .continuous))
-                        }
+                        .padding(spacing)
                     }
-                    .padding(spacing)
+
+                case .bentoRight:
+                    if slide.tiles.count >= 3 {
+                        let leftW = (w - spacing * 3) * 0.58
+                        let rightW = (w - spacing * 3) * 0.42
+                        HStack(spacing: spacing) {
+                            VStack(spacing: spacing) {
+                                tileView(item: slide.tiles[0], index: 0, isHero: false)
+                                    .frame(width: leftW)
+                                    .frame(maxHeight: .infinity)
+                                    .clipShape(RoundedRectangle(cornerRadius: corner, style: .continuous))
+                                tileView(item: slide.tiles[1], index: 1, isHero: false)
+                                    .frame(width: leftW)
+                                    .frame(maxHeight: .infinity)
+                                    .clipShape(RoundedRectangle(cornerRadius: corner, style: .continuous))
+                            }
+
+                            tileView(item: slide.tiles[2], index: 2, isHero: false)
+                                .frame(width: rightW, height: h - spacing * 2)
+                                .clipShape(RoundedRectangle(cornerRadius: corner, style: .continuous))
+                        }
+                        .padding(spacing)
+                    }
+
+                case .grid2x2:
+                    if slide.tiles.count >= 4 {
+                        VStack(spacing: spacing) {
+                            HStack(spacing: spacing) {
+                                tileView(item: slide.tiles[0], index: 0, isHero: false)
+                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                    .clipShape(RoundedRectangle(cornerRadius: corner, style: .continuous))
+                                tileView(item: slide.tiles[1], index: 1, isHero: false)
+                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                    .clipShape(RoundedRectangle(cornerRadius: corner, style: .continuous))
+                            }
+                            HStack(spacing: spacing) {
+                                tileView(item: slide.tiles[2], index: 2, isHero: false)
+                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                    .clipShape(RoundedRectangle(cornerRadius: corner, style: .continuous))
+                                tileView(item: slide.tiles[3], index: 3, isHero: false)
+                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                    .clipShape(RoundedRectangle(cornerRadius: corner, style: .continuous))
+                            }
+                        }
+                        .padding(spacing)
+                    }
                 }
             }
+            .frame(width: w, height: h)
+            .background(Color(red: 0.02, green: 0.03, blue: 0.05))
         }
     }
 
@@ -427,26 +447,25 @@ private struct SlideCanvasView: View {
                 onOrientationDetected: { size in
                     client.updateOrientation(for: item.id, size: size)
                 },
-                shouldLoopShortVideo: { sid in
-                    client.shouldLoopShortVideo(slideId: sid)
-                },
                 onVideoEnded: { sid in
                     client.notifyVideoEnded(slideId: sid)
                 }
             )
+            .id("video-\(item.id)")
         } else {
             PhotoTileView(
                 item: item,
                 url: url,
                 isHero: isHero,
                 kenBurnsSeed: slide.variantSeed + index,
-                slideDurationSec: client.settings.photo_duration_sec,
+                slideDurationSec: client.effectivePhotoDurationSec,
                 isPaused: client.isPaused,
                 isOutgoing: isOutgoing,
                 onOrientationDetected: { size in
                     client.updateOrientation(for: item.id, size: size)
                 }
             )
+            .id("photo-slot-\(index)")
         }
     }
 }

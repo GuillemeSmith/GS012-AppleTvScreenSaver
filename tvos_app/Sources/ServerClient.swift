@@ -5,21 +5,37 @@ import SwiftUI
 final class ServerClient: ObservableObject {
     @AppStorage("server_url") var serverURL: String = "http://homeassistant.local:8090"
     @AppStorage("local_layout_override") var localLayoutOverride: String = ""
+    @AppStorage("local_photo_duration_override") var localPhotoDurationOverride: Int = 0
 
     @Published var items: [MediaItem] = []
     @Published var settings = SlideshowSettings()
-    @Published var previousSlide: SlideDescriptor?
-    @Published var currentSlide: SlideDescriptor?
-    @Published var incomingOpacity: Double = 1.0
+    @Published var deckA: SlideDescriptor?
+    @Published var deckB: SlideDescriptor?
+    @Published var activeDeckIsA: Bool = true
+    @Published var topDeckOpacity: Double = 1.0
     @Published var isLoading = false
     @Published var needsPinAuth = false
     @Published var errorMessage: String?
     @Published var isPaused = false
     @Published var localMuteOverride: Bool?
 
+    var activeSlide: SlideDescriptor? {
+        activeDeckIsA ? deckA : deckB
+    }
+
+    private func setActiveSlide(_ slide: SlideDescriptor) {
+        if activeDeckIsA {
+            deckA = slide
+        } else {
+            deckB = slide
+        }
+    }
+
     private var orientationCache: [String: MediaOrientation] = [:]
     private var order: [Int] = []
     private var queueCursor: Int = 0
+    private var photoOrder: [Int] = []
+    private var photoQueueCursor: Int = 0
     private var slideHistory: [SlideDescriptor] = []
     private var historyIdx: Int = -1
     private var slideCounter: Int = 0
@@ -29,11 +45,12 @@ final class ServerClient: ObservableObject {
     private var lastLeadId: String?
 
     private var syncTimer: Timer?
-    private var advanceTimer: Timer?
+    private var photoTickTimer: Timer?
     private var safetyTimer: Timer?
     private var transitionTask: Task<Void, Never>?
     private var fadeCleanupTask: Task<Void, Never>?
     private var preloadTask: Task<Void, Never>?
+    private var photoRotateTask: Task<Void, Never>?
     private var backgroundVideoWarmTask: Task<Void, Never>?
     private var minElapsed = false
     private var videoEnded = true
@@ -58,6 +75,11 @@ final class ServerClient: ObservableObject {
 
     var effectiveMuted: Bool {
         localMuteOverride ?? settings.mute_videos
+    }
+
+    var effectivePhotoDurationSec: Int {
+        let raw = localPhotoDurationOverride > 0 ? localPhotoDurationOverride : settings.photo_duration_sec
+        return max(2, raw)
     }
 
     func mediaURL(for item: MediaItem) -> URL? {
@@ -106,6 +128,8 @@ final class ServerClient: ObservableObject {
         fadeCleanupTask = nil
         preloadTask?.cancel()
         preloadTask = nil
+        photoRotateTask?.cancel()
+        photoRotateTask = nil
         backgroundVideoWarmTask?.cancel()
         backgroundVideoWarmTask = nil
         clearSlideTimers()
@@ -115,14 +139,16 @@ final class ServerClient: ObservableObject {
         transitionTask?.cancel()
         fadeCleanupTask?.cancel()
         preloadTask?.cancel()
+        photoRotateTask?.cancel()
         backgroundVideoWarmTask?.cancel()
         backgroundVideoWarmTask = nil
         slideHistory.removeAll()
         historyIdx = -1
         preloadedNextSlide = nil
-        previousSlide = nil
-        currentSlide = nil
-        incomingOpacity = 1.0
+        deckA = nil
+        deckB = nil
+        activeDeckIsA = true
+        topDeckOpacity = 1.0
         clearSlideTimers()
         Task {
             await syncFromServer(forceInitialAdvance: true)
@@ -132,8 +158,9 @@ final class ServerClient: ObservableObject {
     func togglePause() {
         isPaused.toggle()
         if isPaused {
+            photoRotateTask?.cancel()
             clearSlideTimers()
-        } else if let current = currentSlide {
+        } else if let current = activeSlide {
             armTimers(for: current)
         }
     }
@@ -148,6 +175,18 @@ final class ServerClient: ObservableObject {
 
     func toggleMute() {
         localMuteOverride = !effectiveMuted
+    }
+
+    func cyclePhotoSpeed() {
+        let presets = [0, 2, 3, 4, 5, 6, 8, 10, 15]
+        if let idx = presets.firstIndex(of: localPhotoDurationOverride) {
+            localPhotoDurationOverride = presets[(idx + 1) % presets.count]
+        } else {
+            localPhotoDurationOverride = 2
+        }
+        if !isPaused, let current = activeSlide {
+            schedulePhotoTickTimer(for: current)
+        }
     }
 
     func loginWithPin(_ pin: String) async -> Bool {
@@ -195,7 +234,12 @@ final class ServerClient: ObservableObject {
             if let httpSt = stResp as? HTTPURLResponse, httpSt.statusCode == 200 {
                 if let decoded = try? JSONDecoder().decode(StatusResponse.self, from: stData),
                    let ss = decoded.slideshow {
+                    let prevDur = settings.photo_duration_sec
                     settings = ss
+                    if localPhotoDurationOverride == 0 && prevDur != ss.photo_duration_sec,
+                       !isPaused, let current = activeSlide {
+                        schedulePhotoTickTimer(for: current)
+                    }
                 }
             }
 
@@ -225,7 +269,7 @@ final class ServerClient: ObservableObject {
 
             let changed = newItems.count != items.count || zip(newItems, items).contains { $0.id != $1.id }
             if changed {
-                let hadSlide = currentSlide != nil
+                let hadSlide = activeSlide != nil
                 items = newItems
                 buildOrder()
                 slideHistory.removeAll()
@@ -234,7 +278,7 @@ final class ServerClient: ObservableObject {
                 if forceInitialAdvance || !hadSlide {
                     showStep(1)
                 }
-            } else if forceInitialAdvance && currentSlide == nil && !items.isEmpty {
+            } else if forceInitialAdvance && activeSlide == nil && !items.isEmpty {
                 showStep(1)
             }
             if !items.isEmpty {
@@ -247,20 +291,20 @@ final class ServerClient: ObservableObject {
 
     func showStep(_ step: Int) {
         guard !items.isEmpty else {
-            previousSlide = nil
-            currentSlide = nil
+            deckA = nil
+            deckB = nil
             return
         }
         if step < 0 {
             if historyIdx > 0 {
                 historyIdx -= 1
-                scheduleSlideActivation(slideHistory[historyIdx], animated: currentSlide != nil)
+                scheduleSlideActivation(slideHistory[historyIdx], animated: activeSlide != nil)
             }
             return
         }
         if historyIdx + 1 < slideHistory.count {
             historyIdx += 1
-            scheduleSlideActivation(slideHistory[historyIdx], animated: currentSlide != nil)
+            scheduleSlideActivation(slideHistory[historyIdx], animated: activeSlide != nil)
             return
         }
 
@@ -276,22 +320,20 @@ final class ServerClient: ObservableObject {
             slideHistory.removeFirst()
         }
         historyIdx = slideHistory.count - 1
-        scheduleSlideActivation(nextSlide, animated: currentSlide != nil)
+        scheduleSlideActivation(nextSlide, animated: activeSlide != nil)
     }
 
     func notifyVideoEnded(slideId: UUID) {
-        guard currentSlide?.id == slideId else { return }
+        guard activeSlide?.id == slideId else { return }
         videoEnded = true
-        maybeAdvanceIfReady()
-    }
-
-    func shouldLoopShortVideo(slideId: UUID) -> Bool {
-        guard currentSlide?.id == slideId else { return false }
-        return !minElapsed
+        if !isPaused && minElapsed {
+            showStep(1)
+        }
     }
 
     private func scheduleSlideActivation(_ slide: SlideDescriptor, animated: Bool) {
         transitionTask?.cancel()
+        photoRotateTask?.cancel()
         transitionTask = Task { [weak self] in
             guard let self else { return }
             await self.activateSlide(slide, animated: animated)
@@ -308,22 +350,36 @@ final class ServerClient: ObservableObject {
         }
         guard !Task.isCancelled else { return }
 
-        if animated, let prev = currentSlide {
-            previousSlide = prev
-            incomingOpacity = 0.0
-            currentSlide = slide
-            withAnimation(.easeInOut(duration: 1.45)) {
-                incomingOpacity = 1.0
+        if animated && activeSlide != nil {
+            if activeDeckIsA {
+                deckB = slide
+            } else {
+                deckA = slide
             }
+            topDeckOpacity = 0.0
+            activeDeckIsA.toggle()
+
+            try? await Task.sleep(nanoseconds: 30_000_000)
+            guard !Task.isCancelled else { return }
+
+            withAnimation(.easeInOut(duration: 0.9)) {
+                self.topDeckOpacity = 1.0
+            }
+
             fadeCleanupTask = Task { [weak self] in
-                try? await Task.sleep(nanoseconds: 1_550_000_000)
+                try? await Task.sleep(nanoseconds: 980_000_000)
                 guard let self, !Task.isCancelled else { return }
-                self.previousSlide = nil
+                if self.activeDeckIsA {
+                    self.deckB = nil
+                } else {
+                    self.deckA = nil
+                }
             }
         } else {
-            previousSlide = nil
-            currentSlide = slide
-            incomingOpacity = 1.0
+            deckA = slide
+            deckB = nil
+            activeDeckIsA = true
+            topDeckOpacity = 1.0
         }
 
         if !isPaused {
@@ -363,7 +419,7 @@ final class ServerClient: ObservableObject {
                         _ = await ImageMemoryCache.shared.prefetch(url: thumb, cacheKey: "thumb:\(item.id)")
                         return (item.id, nil)
                     }
-                    let isPlayingNow = currentSlide?.tiles.contains(where: { $0.id == item.id }) == true
+                    let isPlayingNow = activeSlide?.tiles.contains(where: { $0.id == item.id }) == true
                     if !isPlayingNow,
                        item.size > 0,
                        item.size <= 120 * 1024 * 1024,
@@ -404,7 +460,7 @@ final class ServerClient: ObservableObject {
                 ) != nil {
                     continue
                 }
-                while self.currentSlide?.tiles.contains(where: { $0.id == video.id }) == true {
+                while self.activeSlide?.tiles.contains(where: { $0.id == video.id }) == true {
                     try? await Task.sleep(nanoseconds: 3_000_000_000)
                     guard !Task.isCancelled else { return }
                 }
@@ -415,8 +471,8 @@ final class ServerClient: ObservableObject {
     }
 
     private func clearSlideTimers() {
-        advanceTimer?.invalidate()
-        advanceTimer = nil
+        photoTickTimer?.invalidate()
+        photoTickTimer = nil
         safetyTimer?.invalidate()
         safetyTimer = nil
     }
@@ -425,31 +481,128 @@ final class ServerClient: ObservableObject {
         clearSlideTimers()
         minElapsed = false
         videoEnded = !slide.hasVideo
-
-        let dur = Double(max(3, settings.photo_duration_sec))
-        advanceTimer = Timer.scheduledTimer(withTimeInterval: dur, repeats: false) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                guard let self, self.currentSlide?.id == slide.id else { return }
-                self.minElapsed = true
-                self.maybeAdvanceIfReady()
-            }
-        }
+        schedulePhotoTickTimer(for: slide)
 
         if slide.hasVideo {
             safetyTimer = Timer.scheduledTimer(withTimeInterval: 90, repeats: false) { [weak self] _ in
                 Task { @MainActor [weak self] in
-                    guard let self, self.currentSlide?.id == slide.id else { return }
+                    guard let self, self.activeSlide?.id == slide.id else { return }
                     self.minElapsed = true
                     self.videoEnded = true
-                    self.maybeAdvanceIfReady()
+                    if !self.isPaused {
+                        self.showStep(1)
+                    }
                 }
             }
         }
     }
 
-    private func maybeAdvanceIfReady() {
-        guard !isPaused, minElapsed, videoEnded else { return }
-        showStep(1)
+    private func schedulePhotoTickTimer(for slide: SlideDescriptor) {
+        photoTickTimer?.invalidate()
+        let dur = Double(effectivePhotoDurationSec)
+        let targetId = slide.id
+        photoTickTimer = Timer.scheduledTimer(withTimeInterval: dur, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                await self?.handlePhotoTick(expectedSlideId: targetId)
+            }
+        }
+    }
+
+    private func handlePhotoTick(expectedSlideId: UUID) async {
+        guard !isPaused, let curr = activeSlide, curr.id == expectedSlideId else { return }
+        minElapsed = true
+
+        if !curr.hasVideo || videoEnded {
+            showStep(1)
+            return
+        }
+
+        // Video is still playing: rotate surrounding photo slots smoothly without interrupting the video
+        photoRotateTask?.cancel()
+        photoRotateTask = Task { [weak self] in
+            await self?.rotatePhotosInActiveSlide(expectedSlideId: expectedSlideId)
+        }
+    }
+
+    private func rotatePhotosInActiveSlide(expectedSlideId: UUID) async {
+        guard let curr = activeSlide, curr.id == expectedSlideId, !videoEnded, !isPaused else { return }
+        let photoIndices = curr.tiles.indices.filter { !curr.tiles[$0].isVideo }
+        guard !photoIndices.isEmpty else { return }
+
+        let allPhotos = items.filter { !$0.isVideo }
+        guard allPhotos.count > 1 else { return }
+
+        var excludedIds = Set(curr.tiles.map { $0.id })
+        var replacements: [(Int, MediaItem)] = []
+
+        for slotIdx in photoIndices {
+            let currentItem = curr.tiles[slotIdx]
+            let desiredOrient = orientation(for: currentItem)
+            if let nextPhoto = nextReplacementPhoto(prefer: desiredOrient, excluding: excludedIds, totalPhotos: allPhotos.count) {
+                excludedIds.insert(nextPhoto.id)
+                replacements.append((slotIdx, nextPhoto))
+            }
+        }
+        guard !replacements.isEmpty else { return }
+
+        await withTaskGroup(of: (String, CGSize?).self) { group in
+            for (_, replacement) in replacements {
+                let url = mediaURL(for: replacement)
+                group.addTask {
+                    let img = await ImageMemoryCache.shared.prefetch(url: url, cacheKey: replacement.id)
+                    return (replacement.id, img?.size)
+                }
+            }
+            for await (itemId, size) in group {
+                if let size {
+                    updateOrientation(for: itemId, size: size)
+                }
+            }
+        }
+
+        guard !Task.isCancelled,
+              var updated = activeSlide,
+              updated.id == expectedSlideId,
+              !videoEnded,
+              !isPaused else {
+            return
+        }
+
+        for (slotIdx, replacement) in replacements {
+            if slotIdx < updated.tiles.count && !updated.tiles[slotIdx].isVideo {
+                updated.tiles[slotIdx] = replacement
+            }
+        }
+        setActiveSlide(updated)
+    }
+
+    private func nextReplacementPhoto(
+        prefer desired: MediaOrientation,
+        excluding: Set<String>,
+        totalPhotos: Int
+    ) -> MediaItem? {
+        if photoOrder.isEmpty { buildPhotoOrder() }
+        var fallback: MediaItem?
+        let maxScan = max(1, photoOrder.count * 2)
+        for _ in 0..<maxScan {
+            if photoQueueCursor >= photoOrder.count { buildPhotoOrder() }
+            guard !photoOrder.isEmpty else { return nil }
+            let idx = photoOrder[photoQueueCursor]
+            photoQueueCursor += 1
+            guard idx < items.count else { continue }
+            let candidate = items[idx]
+            if candidate.isVideo { continue }
+            if totalPhotos > excluding.count && excluding.contains(candidate.id) {
+                continue
+            }
+            if desired == .unknown || orientation(for: candidate) == desired {
+                return candidate
+            }
+            if fallback == nil {
+                fallback = candidate
+            }
+        }
+        return fallback
     }
 
     private func buildOrder() {
@@ -458,6 +611,15 @@ final class ServerClient: ObservableObject {
             order.shuffle()
         }
         queueCursor = 0
+        buildPhotoOrder()
+    }
+
+    private func buildPhotoOrder() {
+        photoOrder = items.indices.filter { !items[$0].isVideo }
+        if settings.shuffle {
+            photoOrder.shuffle()
+        }
+        photoQueueCursor = 0
     }
 
     private func peekCandidates(count: Int) -> [MediaItem] {
@@ -534,7 +696,6 @@ final class ServerClient: ObservableObject {
             return picked
         }
 
-        // Small library variety: never repeat the same layout twice in a row when alternatives exist
         if items.count == 2 {
             if lastLayout == .duoPortrait {
                 if let solo = pickTile(prefer: nil) {

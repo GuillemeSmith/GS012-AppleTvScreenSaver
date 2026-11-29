@@ -71,7 +71,7 @@ enum TileLayoutKind: String, Equatable {
 struct SlideDescriptor: Identifiable, Equatable {
     let id: UUID
     let layout: TileLayoutKind
-    let tiles: [MediaItem]
+    var tiles: [MediaItem]
     let variantSeed: Int
 
     var hasVideo: Bool {

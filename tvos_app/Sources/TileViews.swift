@@ -1,4 +1,5 @@
 import AVFoundation
+import ImageIO
 import SwiftUI
 import UIKit
 
@@ -29,13 +30,31 @@ final class ImageMemoryCache {
             if let http = resp as? HTTPURLResponse, http.statusCode != 200 {
                 return nil
             }
-            guard let rawImage = UIImage(data: data) else { return nil }
-            let prepared = await rawImage.byPreparingForDisplay() ?? rawImage
+            let decoded: UIImage? = await Task.detached(priority: .userInitiated) {
+                Self.decodeDownsampled(data: data, maxPixelSize: 2160)
+            }.value
+            guard let prepared = decoded else { return nil }
             set(prepared, for: cacheKey)
             return prepared
         } catch {
             return nil
         }
+    }
+
+    nonisolated private static func decodeDownsampled(data: Data, maxPixelSize: Int) -> UIImage? {
+        let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
+        if let source = CGImageSourceCreateWithData(data as CFData, sourceOptions as CFDictionary) {
+            let thumbOptions: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+            ]
+            if let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOptions as CFDictionary) {
+                return UIImage(cgImage: cgImage)
+            }
+        }
+        return UIImage(data: data)
     }
 }
 
@@ -49,8 +68,11 @@ struct PhotoTileView: View {
     let isOutgoing: Bool
     let onOrientationDetected: (CGSize) -> Void
 
-    @State private var uiImage: UIImage?
+    @State private var displayedImage: UIImage?
+    @State private var previousImage: UIImage?
+    @State private var crossfadeOpacity: Double = 1.0
     @State private var animateKB = false
+    @State private var clearPrevTask: Task<Void, Never>?
 
     init(
         item: MediaItem,
@@ -70,56 +92,43 @@ struct PhotoTileView: View {
         self.isPaused = isPaused
         self.isOutgoing = isOutgoing
         self.onOrientationDetected = onOrientationDetected
-        _uiImage = State(initialValue: ImageMemoryCache.shared.get(item.id))
+        _displayedImage = State(initialValue: ImageMemoryCache.shared.get(item.id))
     }
 
     private var kenBurnsDuration: Double {
-        Double(max(8, slideDurationSec)) + 3.0
+        Double(max(6, slideDurationSec)) + 3.0
     }
 
     var body: some View {
         GeometryReader { geo in
             ZStack {
                 Color(red: 0.05, green: 0.08, blue: 0.14)
-                if let image = uiImage {
-                    let isPortrait = image.size.height > image.size.width * 1.05
-                    if isHero && isPortrait {
-                        Image(uiImage: image)
-                            .resizable()
-                            .scaledToFill()
-                            .frame(width: geo.size.width, height: geo.size.height)
-                            .scaleEffect(1.18)
-                            .blur(radius: 42)
-                            .opacity(0.45)
-                            .clipped()
-                    }
 
-                    Image(uiImage: image)
-                        .resizable()
-                        .modifier(TileAspectModifier(fill: !isHero))
-                        .frame(width: geo.size.width, height: geo.size.height)
-                        .scaleEffect(animateKB ? 1.08 : 1.0)
-                        .offset(
-                            x: animateKB ? (kenBurnsSeed % 2 == 0 ? -10 : 10) : 0,
-                            y: animateKB ? -8 : 0
-                        )
-                        .clipped()
-                } else {
-                    Color(red: 0.06, green: 0.09, blue: 0.16)
+                if let prev = previousImage {
+                    renderedImage(prev, size: geo.size, animated: false)
+                }
+
+                if let image = displayedImage {
+                    renderedImage(image, size: geo.size, animated: true)
+                        .opacity(crossfadeOpacity)
                 }
             }
         }
         .onAppear {
-            if let existing = uiImage {
+            if let existing = displayedImage {
                 onOrientationDetected(existing.size)
                 triggerKenBurns()
             }
         }
         .task(id: item.id) {
-            await ensureImageLoaded()
+            await loadOrCrossfadeToCurrentItem()
+        }
+        .onDisappear {
+            clearPrevTask?.cancel()
+            clearPrevTask = nil
         }
         .onChange(of: isPaused) { paused in
-            if !paused && uiImage != nil && !animateKB {
+            if !paused && displayedImage != nil && !animateKB {
                 withAnimation(.linear(duration: kenBurnsDuration)) {
                     animateKB = true
                 }
@@ -127,19 +136,72 @@ struct PhotoTileView: View {
         }
     }
 
-    private func ensureImageLoaded() async {
-        if let existing = uiImage ?? ImageMemoryCache.shared.get(item.id) {
-            await MainActor.run {
-                if uiImage == nil { uiImage = existing }
-                onOrientationDetected(existing.size)
-                triggerKenBurns()
+    @ViewBuilder
+    private func renderedImage(_ image: UIImage, size: CGSize, animated: Bool) -> some View {
+        let isPortrait = image.size.height > image.size.width * 1.05
+        ZStack {
+            if isHero && isPortrait {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: size.width, height: size.height)
+                    .scaleEffect(1.18)
+                    .blur(radius: 42)
+                    .opacity(0.45)
+                    .clipped()
             }
-            return
+
+            Image(uiImage: image)
+                .resizable()
+                .modifier(TileAspectModifier(fill: !isHero))
+                .frame(width: size.width, height: size.height)
+                .scaleEffect(animated && animateKB ? 1.08 : 1.0)
+                .offset(
+                    x: animated && animateKB ? (kenBurnsSeed % 2 == 0 ? -10 : 10) : 0,
+                    y: animated && animateKB ? -8 : 0
+                )
+                .clipped()
         }
-        if let loaded = await ImageMemoryCache.shared.prefetch(url: url, cacheKey: item.id) {
+    }
+
+    private func loadOrCrossfadeToCurrentItem() async {
+        let targetId = item.id
+        let newImage: UIImage?
+        if let cached = ImageMemoryCache.shared.get(targetId) {
+            newImage = cached
+        } else {
+            newImage = await ImageMemoryCache.shared.prefetch(url: url, cacheKey: targetId)
+        }
+        guard !Task.isCancelled, let loaded = newImage else { return }
+
+        await MainActor.run {
+            onOrientationDetected(loaded.size)
+        }
+        if let old = displayedImage, old !== loaded {
             await MainActor.run {
-                uiImage = loaded
-                onOrientationDetected(loaded.size)
+                clearPrevTask?.cancel()
+                previousImage = old
+                crossfadeOpacity = 0.0
+                animateKB = false
+                displayedImage = loaded
+            }
+            try? await Task.sleep(nanoseconds: 25_000_000)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                withAnimation(.easeInOut(duration: 0.75)) {
+                    crossfadeOpacity = 1.0
+                }
+                triggerKenBurns()
+                clearPrevTask = Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 820_000_000)
+                    guard !Task.isCancelled else { return }
+                    previousImage = nil
+                }
+            }
+        } else {
+            await MainActor.run {
+                displayedImage = loaded
+                crossfadeOpacity = 1.0
                 triggerKenBurns()
             }
         }
@@ -177,7 +239,6 @@ struct VideoTileBoxView: View {
     let isOutgoing: Bool
     let needsOrientationProbe: Bool
     let onOrientationDetected: (CGSize) -> Void
-    let shouldLoopShortVideo: (UUID) -> Bool
     let onVideoEnded: (UUID) -> Void
 
     @State private var posterImage: UIImage?
@@ -194,7 +255,6 @@ struct VideoTileBoxView: View {
         isOutgoing: Bool,
         needsOrientationProbe: Bool,
         onOrientationDetected: @escaping (CGSize) -> Void,
-        shouldLoopShortVideo: @escaping (UUID) -> Bool,
         onVideoEnded: @escaping (UUID) -> Void
     ) {
         self.item = item
@@ -207,7 +267,6 @@ struct VideoTileBoxView: View {
         self.isOutgoing = isOutgoing
         self.needsOrientationProbe = needsOrientationProbe
         self.onOrientationDetected = onOrientationDetected
-        self.shouldLoopShortVideo = shouldLoopShortVideo
         self.onVideoEnded = onVideoEnded
         _posterImage = State(initialValue: ImageMemoryCache.shared.get("thumb:\(item.id)"))
         let cachedURL = VideoDiskCache.shared.cachedFileURL(
@@ -250,7 +309,6 @@ struct VideoTileBoxView: View {
                     isOutgoing: isOutgoing,
                     needsOrientationProbe: needsOrientationProbe,
                     onOrientationDetected: onOrientationDetected,
-                    shouldLoopShortVideo: shouldLoopShortVideo,
                     onVideoEnded: onVideoEnded
                 )
             }
@@ -295,7 +353,6 @@ struct VideoTileView: UIViewRepresentable {
     let isOutgoing: Bool
     let needsOrientationProbe: Bool
     let onOrientationDetected: (CGSize) -> Void
-    let shouldLoopShortVideo: (UUID) -> Bool
     let onVideoEnded: (UUID) -> Void
 
     final class Coordinator {
@@ -306,6 +363,7 @@ struct VideoTileView: UIViewRepresentable {
         var currentURL: URL?
         var isPaused = false
         var isOutgoing = false
+        var hasFinishedPlaying = false
 
         func cleanup() {
             sizeTask?.cancel()
@@ -329,8 +387,6 @@ struct VideoTileView: UIViewRepresentable {
 
     func makeUIView(context: Context) -> PlayerContainerView {
         let view = PlayerContainerView()
-        try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
-        try? AVAudioSession.sharedInstance().setActive(true)
         setupPlayer(in: view, context: context)
         return view
     }
@@ -348,7 +404,7 @@ struct VideoTileView: UIViewRepresentable {
             player.isMuted = isOutgoing ? true : isMuted
             if isPaused {
                 player.pause()
-            } else if player.timeControlStatus != .playing {
+            } else if !isOutgoing && !context.coordinator.hasFinishedPlaying && player.timeControlStatus != .playing {
                 player.play()
             }
         }
@@ -377,13 +433,14 @@ struct VideoTileView: UIViewRepresentable {
 
         context.coordinator.isPaused = isPaused
         context.coordinator.isOutgoing = isOutgoing
+        context.coordinator.hasFinishedPlaying = false
         context.coordinator.currentURL = url
         context.coordinator.player = player
 
         context.coordinator.readyObservation = view.playerLayer.observe(\.isReadyForDisplay, options: [.initial, .new]) { layer, _ in
             guard layer.isReadyForDisplay else { return }
             DispatchQueue.main.async {
-                UIView.animate(withDuration: 0.4) {
+                UIView.animate(withDuration: 0.35) {
                     view.alpha = 1.0
                 }
             }
@@ -395,19 +452,12 @@ struct VideoTileView: UIViewRepresentable {
             object: playerItem,
             queue: .main
         ) { _ in
+            coord.hasFinishedPlaying = true
             guard !coord.isOutgoing else {
-                player.seek(to: .zero)
-                if !coord.isPaused { player.play() }
+                player.pause()
                 return
             }
-            if shouldLoopShortVideo(slideId) {
-                player.seek(to: .zero)
-                if !coord.isPaused {
-                    player.play()
-                }
-            } else {
-                onVideoEnded(slideId)
-            }
+            onVideoEnded(slideId)
         }
 
         if needsOrientationProbe {

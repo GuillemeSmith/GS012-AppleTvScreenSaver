@@ -105,7 +105,7 @@ class ConfigManager:
                     cfg.setdefault(
                         "slideshow",
                         {
-                            "photo_duration_sec": 8,
+                            "photo_duration_sec": 5,
                             "shuffle": True,
                             "mute_videos": False,
                             "show_clock": True,
@@ -148,7 +148,7 @@ class ConfigManager:
             "pin_is_default": pin == "1234",
             "session_secret": secrets.token_hex(32),
             "slideshow": {
-                "photo_duration_sec": 8,
+                "photo_duration_sec": 5,
                 "shuffle": True,
                 "mute_videos": False,
                 "show_clock": True,
@@ -948,7 +948,7 @@ class LANOnlyMediaHandler(BaseHTTPRequestHandler):
                 if "photo_duration_sec" in incoming:
                     try:
                         dur = int(incoming["photo_duration_sec"])
-                        ss["photo_duration_sec"] = max(3, min(120, dur))
+                        ss["photo_duration_sec"] = max(2, min(120, dur))
                     except (TypeError, ValueError):
                         pass
                 for flag in ("shuffle", "mute_videos", "show_clock", "show_qr_on_tv"):
