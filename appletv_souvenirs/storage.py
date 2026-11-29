@@ -1,12 +1,10 @@
-"""Storage backends for Apple TV local media server (Local folder & Google Drive)."""
+"""Google Drive Cloud storage backend for Apple TV Souvenirs (0 MB stored locally)."""
 
 from __future__ import annotations
 
-import base64
 from collections import OrderedDict
-from datetime import datetime, timezone
+from datetime import datetime
 from email.utils import formatdate
-import hashlib
 import http.client
 import json
 import mimetypes
@@ -41,13 +39,39 @@ VIDEO_EXTENSIONS = {
     ".webm",
     ".mkv",
     ".avi",
+    ".3gp",
+    ".mts",
+    ".m2ts",
+    ".mpg",
+    ".mpeg",
+    ".ogv",
 }
 
 SUPPORTED_EXTENSIONS = IMAGE_EXTENSIONS | VIDEO_EXTENSIONS
 
 DRIVE_SCOPE_FULL = "https://www.googleapis.com/auth/drive"
-DRIVE_SCOPE_FILE = "https://www.googleapis.com/auth/drive.file"
 DRIVE_SCOPE = DRIVE_SCOPE_FULL
+
+_FALLBACK_MIME_EXT = {
+    "video/quicktime": ".mov",
+    "video/mp4": ".mp4",
+    "video/x-m4v": ".m4v",
+    "video/webm": ".webm",
+    "video/x-matroska": ".mkv",
+    "video/x-msvideo": ".avi",
+    "video/3gpp": ".3gp",
+    "video/mp2t": ".mts",
+    "video/mpeg": ".mpg",
+    "video/ogg": ".ogv",
+    "image/jpeg": ".jpg",
+    "image/png": ".png",
+    "image/webp": ".webp",
+    "image/heic": ".heic",
+    "image/heif": ".heif",
+    "image/avif": ".avif",
+    "image/gif": ".gif",
+    "image/bmp": ".bmp",
+}
 
 
 def register_mime_types() -> None:
@@ -63,12 +87,34 @@ def register_mime_types() -> None:
         ".mp4": "video/mp4",
         ".webm": "video/webm",
         ".avi": "video/x-msvideo",
+        ".3gp": "video/3gpp",
+        ".mts": "video/mp2t",
+        ".m2ts": "video/mp2t",
+        ".mpg": "video/mpeg",
+        ".mpeg": "video/mpeg",
+        ".ogv": "video/ogg",
     }
     for ext, mime in extra.items():
         mimetypes.add_type(mime, ext)
 
 
 register_mime_types()
+
+
+def extract_drive_folder_id(spec: str) -> str | None:
+    """Extract a Google Drive folder ID from a Drive URL or raw folder ID string."""
+    raw = (spec or "").strip()
+    if not raw:
+        return None
+    match = re.search(r"/folders/([A-Za-z0-9_-]{15,})", raw)
+    if match:
+        return match.group(1)
+    match = re.search(r"[?&]id=([A-Za-z0-9_-]{15,})", raw)
+    if match:
+        return match.group(1)
+    if " " not in raw and "/" not in raw and re.fullmatch(r"[A-Za-z0-9_-]{25,}", raw):
+        return raw
+    return None
 
 
 def _extract_media_dimensions(file_obj: dict[str, Any], kind: str) -> tuple[int, int, str]:
@@ -183,262 +229,6 @@ def parse_range_header(range_header: str | None, total_size: int) -> tuple[int, 
         return "invalid"
 
 
-def encode_local_id(filename: str) -> str:
-    return base64.urlsafe_b64encode(filename.encode("utf-8")).decode("ascii").rstrip("=")
-
-
-def decode_local_id(item_id: str) -> str | None:
-    try:
-        padded = item_id + "=" * (-len(item_id) % 4)
-        name = base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8")
-        if "/" in name or "\\" in name or name in ("", ".", ".."):
-            return None
-        return name
-    except Exception:
-        return None
-
-
-class LocalStorageBackend:
-    """Stores photos and videos in a local directory (or Google Drive Desktop sync folder)."""
-
-    mode = "local"
-
-    def __init__(self, directory: Path) -> None:
-        self.directory = Path(directory)
-        self.directory.mkdir(parents=True, exist_ok=True)
-        self._lock = threading.Lock()
-
-    def set_directory(self, directory: Path) -> None:
-        with self._lock:
-            self.directory = Path(directory)
-            self.directory.mkdir(parents=True, exist_ok=True)
-
-    def _safe_path(self, filename: str) -> Path | None:
-        if not filename or "/" in filename or "\\" in filename or filename.startswith("."):
-            return None
-        base = self.directory.resolve()
-        candidate = (base / filename).resolve()
-        try:
-            candidate.relative_to(base)
-        except ValueError:
-            return None
-        if candidate == base:
-            return None
-        return candidate
-
-    def list_items(self) -> list[dict[str, Any]]:
-        items: list[dict[str, Any]] = []
-        base = self.directory
-        if not base.exists():
-            return items
-        try:
-            entries = list(base.iterdir())
-        except OSError:
-            return items
-
-        for entry in entries:
-            if not entry.is_file() or entry.name.startswith(".") or entry.name.endswith(".part"):
-                continue
-            info = guess_media_info(entry.name)
-            if not info:
-                continue
-            kind, mime_type = info
-            try:
-                st = entry.stat()
-            except OSError:
-                continue
-            items.append(
-                {
-                    "id": encode_local_id(entry.name),
-                    "name": entry.name,
-                    "kind": kind,
-                    "mime_type": mime_type,
-                    "size": st.st_size,
-                    "mtime": float(st.st_mtime),
-                    "width": 0,
-                    "height": 0,
-                    "orientation": "unknown",
-                }
-            )
-        items.sort(key=lambda x: x["mtime"], reverse=True)
-        return items
-
-    def get_by_id(self, item_id: str) -> dict[str, Any] | None:
-        filename = decode_local_id(item_id)
-        if not filename:
-            return None
-        return self.get_by_name(filename)
-
-    def get_by_name(self, name: str) -> dict[str, Any] | None:
-        path = self._safe_path(name)
-        if not path or not path.is_file():
-            return None
-        info = guess_media_info(path.name)
-        if not info:
-            return None
-        kind, mime_type = info
-        try:
-            st = path.stat()
-        except OSError:
-            return None
-        return {
-            "id": encode_local_id(path.name),
-            "name": path.name,
-            "kind": kind,
-            "mime_type": mime_type,
-            "size": st.st_size,
-            "mtime": float(st.st_mtime),
-            "width": 0,
-            "height": 0,
-            "orientation": "unknown",
-        }
-
-    def save_stream(
-        self,
-        filename: str,
-        mime_type: str | None,
-        rfile: Any,
-        content_length: int,
-    ) -> dict[str, Any]:
-        clean = sanitize_filename(filename)
-        info = guess_media_info(clean, mime_type)
-        if not info:
-            # Map common fallback extension from mime_type if filename lacked one
-            if mime_type and mime_type.startswith("image/"):
-                ext = mimetypes.guess_extension(mime_type) or ".jpg"
-                clean = f"{Path(clean).stem}{ext}"
-                info = guess_media_info(clean, mime_type)
-            elif mime_type and mime_type.startswith("video/"):
-                ext = mimetypes.guess_extension(mime_type) or ".mp4"
-                clean = f"{Path(clean).stem}{ext}"
-                info = guess_media_info(clean, mime_type)
-        if not info:
-            raise ValueError("Format de fichier non supporté (photos et vidéos uniquement).")
-
-        kind, resolved_mime = info
-        with self._lock:
-            self.directory.mkdir(parents=True, exist_ok=True)
-            stem = Path(clean).stem
-            ext = Path(clean).suffix
-            candidate_name = clean
-            counter = 1
-            while (self.directory / candidate_name).exists() or (
-                self.directory / f".{candidate_name}.part"
-            ).exists():
-                candidate_name = f"{stem}_{counter}{ext}"
-                counter += 1
-            target_path = self.directory / candidate_name
-            part_path = self.directory / f".{candidate_name}.part"
-
-        bytes_remaining = content_length
-        try:
-            with open(part_path, "wb") as out:
-                while bytes_remaining > 0:
-                    chunk = rfile.read(min(CHUNK_SIZE, bytes_remaining))
-                    if not chunk:
-                        raise EOFError("Connexion interrompue pendant le transfert.")
-                    out.write(chunk)
-                    bytes_remaining -= len(chunk)
-                out.flush()
-            os.replace(part_path, target_path)
-        except Exception:
-            try:
-                if part_path.exists():
-                    part_path.unlink()
-            except OSError:
-                pass
-            raise
-
-        st = target_path.stat()
-        return {
-            "id": encode_local_id(target_path.name),
-            "name": target_path.name,
-            "kind": kind,
-            "mime_type": resolved_mime,
-            "size": st.st_size,
-            "mtime": float(st.st_mtime),
-        }
-
-    def open_stream(
-        self,
-        item_id: str,
-        range_header: str | None = None,
-    ) -> tuple[int, dict[str, str], Iterator[bytes]] | None:
-        filename = decode_local_id(item_id)
-        if not filename:
-            return None
-        path = self._safe_path(filename)
-        if not path or not path.is_file():
-            return None
-        info = guess_media_info(path.name)
-        if not info:
-            return None
-        _, mime_type = info
-        st = path.stat()
-        total_size = st.st_size
-        etag = f'"{hashlib.sha1(f"{path.name}:{st.st_size}:{st.st_mtime_ns}".encode()).hexdigest()}"'
-        last_mod = formatdate(st.st_mtime, usegmt=True)
-
-        parsed = parse_range_header(range_header, total_size)
-        if parsed == "invalid":
-            headers = {
-                "Content-Range": f"bytes */{total_size}",
-                "Accept-Ranges": "bytes",
-                "Content-Length": "0",
-            }
-            return 416, headers, iter(())
-
-        if parsed is None:
-            start, end = 0, total_size - 1
-            status = 200
-            headers = {
-                "Content-Type": mime_type,
-                "Content-Length": str(total_size),
-                "Accept-Ranges": "bytes",
-                "ETag": etag,
-                "Last-Modified": last_mod,
-                "Cache-Control": "private, max-age=86400",
-            }
-        else:
-            start, end = parsed
-            length = end - start + 1
-            status = 206
-            headers = {
-                "Content-Type": mime_type,
-                "Content-Length": str(length),
-                "Content-Range": f"bytes {start}-{end}/{total_size}",
-                "Accept-Ranges": "bytes",
-                "ETag": etag,
-                "Last-Modified": last_mod,
-                "Cache-Control": "private, max-age=86400",
-            }
-
-        def chunk_iter() -> Iterator[bytes]:
-            remaining = (end - start + 1) if total_size > 0 else 0
-            if remaining <= 0:
-                return
-            with open(path, "rb") as fp:
-                fp.seek(start)
-                while remaining > 0:
-                    data = fp.read(min(CHUNK_SIZE, remaining))
-                    if not data:
-                        break
-                    remaining -= len(data)
-                    yield data
-
-        return status, headers, chunk_iter()
-
-    def delete(self, item_id: str) -> bool:
-        filename = decode_local_id(item_id)
-        if not filename:
-            return False
-        path = self._safe_path(filename)
-        if not path or not path.is_file():
-            return False
-        path.unlink()
-        return True
-
-
 class GoogleDriveStorageBackend:
     """Streams photos and videos directly to/from a dedicated Google Drive folder (0 MB local)."""
 
@@ -529,7 +319,7 @@ class GoogleDriveStorageBackend:
     ) -> dict[str, Any]:
         client_id = client_id.strip()
         client_secret = client_secret.strip()
-        folder_name = (folder_name or "AppleTV-Souvenirs").strip() or "AppleTV-Souvenirs"
+        folder_spec = (folder_name or "AppleTV-Souvenirs").strip() or "AppleTV-Souvenirs"
         if not client_id or not client_secret:
             raise ValueError("Client ID et Client Secret Google requis.")
 
@@ -537,40 +327,17 @@ class GoogleDriveStorageBackend:
         gd = cfg.setdefault("gdrive", {})
         gd["client_id"] = client_id
         gd["client_secret"] = client_secret
-        gd["folder_name"] = folder_name
-        gd["full_access_requested"] = bool(full_access)
+        gd["folder_name"] = folder_spec
+        gd["full_access_requested"] = True
         gd["last_redirect_uri"] = redirect_uri
         self._save_cfg(cfg)
-
-        chosen_scope = DRIVE_SCOPE_FULL if full_access else DRIVE_SCOPE_FILE
-        detail = ""
-
-        if not full_access:
-            status, resp = self._form_post(
-                "https://oauth2.googleapis.com/device/code",
-                {"client_id": client_id, "scope": chosen_scope},
-            )
-            if status == 200 and resp.get("device_code"):
-                self._pending_device = {
-                    "device_code": resp["device_code"],
-                    "interval": int(resp.get("interval", 5)),
-                    "expires_at": time.time() + int(resp.get("expires_in", 1800)),
-                }
-                return {
-                    "mode": "device",
-                    "verification_url": resp.get("verification_url", "https://www.google.com/device"),
-                    "user_code": resp.get("user_code", ""),
-                    "interval": int(resp.get("interval", 5)),
-                    "expires_in": int(resp.get("expires_in", 1800)),
-                }
-            detail = resp.get("error_description") or resp.get("error") or ""
 
         auth_params = urllib.parse.urlencode(
             {
                 "client_id": client_id,
                 "redirect_uri": redirect_uri,
                 "response_type": "code",
-                "scope": chosen_scope,
+                "scope": DRIVE_SCOPE_FULL,
                 "access_type": "offline",
                 "prompt": "consent",
             }
@@ -579,38 +346,14 @@ class GoogleDriveStorageBackend:
             "mode": "auth_code",
             "auth_url": f"https://accounts.google.com/o/oauth2/v2/auth?{auth_params}",
             "redirect_uri": redirect_uri,
-            "detail": detail,
+            "detail": "",
         }
 
     def poll_device_auth(self) -> dict[str, Any]:
-        if not self._pending_device:
-            return {"status": "error", "error": "Aucune demande d'autorisation en cours."}
-        if time.time() > self._pending_device["expires_at"]:
-            self._pending_device = None
-            return {"status": "expired", "error": "Le code a expiré, veuillez recommencer."}
-
-        cfg = self._get_cfg()
-        gd = cfg.get("gdrive", {})
-        status, resp = self._form_post(
-            "https://oauth2.googleapis.com/token",
-            {
-                "client_id": gd.get("client_id", ""),
-                "client_secret": gd.get("client_secret", ""),
-                "device_code": self._pending_device["device_code"],
-                "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
-            },
-        )
-        if status == 200 and resp.get("access_token"):
-            self._pending_device = None
-            return self._finalize_token(resp)
-
-        err = resp.get("error", "")
-        if err in ("authorization_pending", "slow_down"):
-            return {"status": "pending"}
-        if err in ("expired_token", "access_denied"):
-            self._pending_device = None
-            return {"status": "error", "error": resp.get("error_description") or err}
-        return {"status": "error", "error": resp.get("error_description") or err or "Erreur OAuth"}
+        return {
+            "status": "error",
+            "error": "Utilisez le bouton « Ouvrir la page Google » puis collez le code d'autorisation.",
+        }
 
     def exchange_auth_code(self, code_or_url: str, redirect_uri: str) -> dict[str, Any]:
         raw = (code_or_url or "").strip()
@@ -652,20 +395,23 @@ class GoogleDriveStorageBackend:
         if scope_str:
             gd["scope_mode"] = "full" if (DRIVE_SCOPE_FULL in scope_str.split()) else "app_only"
         else:
-            gd["scope_mode"] = "full" if gd.get("full_access_requested", True) else "app_only"
+            gd["scope_mode"] = "full"
         self._save_cfg(cfg)
 
-        folder_id = self.ensure_folder()
+        folder_id, resolved_name = self.ensure_folder()
         cfg = self._get_cfg()
         cfg["storage_mode"] = "gdrive"
-        cfg.setdefault("gdrive", {})["folder_id"] = folder_id
+        gd = cfg.setdefault("gdrive", {})
+        gd["folder_id"] = folder_id
+        gd["folder_name"] = resolved_name
         self._save_cfg(cfg)
         self.invalidate_cache()
         return {
             "status": "connected",
-            "folder_name": cfg["gdrive"].get("folder_name", "AppleTV-Souvenirs"),
+            "folder_name": resolved_name,
             "folder_id": folder_id,
-            "scope_mode": cfg["gdrive"].get("scope_mode", "app_only"),
+            "folder_url": f"https://drive.google.com/drive/folders/{folder_id}",
+            "scope_mode": gd.get("scope_mode", "full"),
         }
 
     def get_direct_access_token(self) -> str | None:
@@ -683,7 +429,8 @@ class GoogleDriveStorageBackend:
         gd.pop("refresh_token", None)
         gd.pop("token_expiry", None)
         gd.pop("folder_id", None)
-        cfg["storage_mode"] = "local"
+        gd.pop("scope_mode", None)
+        cfg["storage_mode"] = "gdrive"
         self._save_cfg(cfg)
         self.invalidate_cache()
         with self._cache_lock:
@@ -723,43 +470,122 @@ class GoogleDriveStorageBackend:
             self._save_cfg(cfg)
             return gd["access_token"]
 
-    def ensure_folder(self) -> str:
-        cfg = self._get_cfg()
-        gd = cfg.setdefault("gdrive", {})
-        folder_name = gd.get("folder_name") or "AppleTV-Souvenirs"
-        token = self._get_access_token()
-        headers = {"Authorization": f"Bearer {token}"}
-
-        escaped = folder_name.replace("'", "\\'")
-        query = (
-            f"name = '{escaped}' and "
-            "mimeType = 'application/vnd.google-apps.folder' and trashed = false"
+    def _folder_has_items(self, folder_id: str, headers: dict[str, str]) -> bool:
+        qs = urllib.parse.urlencode(
+            {
+                "q": f"'{folder_id}' in parents and trashed = false",
+                "pageSize": "1",
+                "fields": "files(id)",
+                "supportsAllDrives": "true",
+                "includeItemsFromAllDrives": "true",
+            }
         )
-        qs = urllib.parse.urlencode({"q": query, "fields": "files(id,name)", "pageSize": "5"})
         status, data = self._http_json(
             "GET",
             f"https://www.googleapis.com/drive/v3/files?{qs}",
             headers=headers,
         )
-        if status == 200 and data.get("files"):
-            return data["files"][0]["id"]
+        return status == 200 and bool(data.get("files"))
+
+    def ensure_folder(self, folder_spec: str | None = None) -> tuple[str, str]:
+        cfg = self._get_cfg()
+        gd = cfg.setdefault("gdrive", {})
+        spec = (folder_spec if folder_spec is not None else gd.get("folder_name") or "AppleTV-Souvenirs").strip()
+        if not spec:
+            spec = "AppleTV-Souvenirs"
+        token = self._get_access_token()
+        headers = {"Authorization": f"Bearer {token}"}
+
+        direct_id = extract_drive_folder_id(spec)
+        if direct_id:
+            qs = urllib.parse.urlencode(
+                {
+                    "fields": "id,name,mimeType,trashed",
+                    "supportsAllDrives": "true",
+                }
+            )
+            status, meta = self._http_json(
+                "GET",
+                f"https://www.googleapis.com/drive/v3/files/{urllib.parse.quote(direct_id)}?{qs}",
+                headers=headers,
+            )
+            if status != 200 or meta.get("trashed") or meta.get("mimeType") != "application/vnd.google-apps.folder":
+                raise ValueError(
+                    "Dossier Google Drive introuvable ou inaccessible. Vérifiez le lien/ID et que le compte connecté y a bien accès."
+                )
+            return meta["id"], meta.get("name") or spec
+
+        escaped = spec.replace("'", "\\'")
+        query = (
+            f"name = '{escaped}' and "
+            "mimeType = 'application/vnd.google-apps.folder' and trashed = false"
+        )
+        qs = urllib.parse.urlencode(
+            {
+                "q": query,
+                "fields": "files(id,name)",
+                "pageSize": "10",
+                "orderBy": "modifiedTime desc",
+                "supportsAllDrives": "true",
+                "includeItemsFromAllDrives": "true",
+            }
+        )
+        status, data = self._http_json(
+            "GET",
+            f"https://www.googleapis.com/drive/v3/files?{qs}",
+            headers=headers,
+        )
+        files = [f for f in (data.get("files") or []) if f.get("id")] if status == 200 else []
+        if files:
+            existing_id = gd.get("folder_id")
+            if existing_id:
+                for candidate in files:
+                    if candidate["id"] == existing_id and self._folder_has_items(existing_id, headers):
+                        return candidate["id"], candidate.get("name") or spec
+            for candidate in files[:5]:
+                if self._folder_has_items(candidate["id"], headers):
+                    return candidate["id"], candidate.get("name") or spec
+            if existing_id:
+                for candidate in files:
+                    if candidate["id"] == existing_id:
+                        return candidate["id"], candidate.get("name") or spec
+            return files[0]["id"], files[0].get("name") or spec
 
         payload = json.dumps(
             {
-                "name": folder_name,
+                "name": spec,
                 "mimeType": "application/vnd.google-apps.folder",
             }
         ).encode("utf-8")
-        headers["Content-Type"] = "application/json; charset=UTF-8"
+        post_headers = dict(headers)
+        post_headers["Content-Type"] = "application/json; charset=UTF-8"
         status, created = self._http_json(
             "POST",
-            "https://www.googleapis.com/drive/v3/files?fields=id,name",
-            headers=headers,
+            "https://www.googleapis.com/drive/v3/files?fields=id,name&supportsAllDrives=true",
+            headers=post_headers,
             body=payload,
         )
         if status not in (200, 201) or not created.get("id"):
             raise RuntimeError(f"Impossible de créer le dossier Google Drive: {created}")
-        return created["id"]
+        return created["id"], created.get("name") or spec
+
+    def set_folder(self, folder_spec: str) -> dict[str, Any]:
+        folder_id, resolved_name = self.ensure_folder(folder_spec)
+        cfg = self._get_cfg()
+        gd = cfg.setdefault("gdrive", {})
+        gd["folder_id"] = folder_id
+        gd["folder_name"] = resolved_name
+        cfg["storage_mode"] = "gdrive"
+        self._save_cfg(cfg)
+        self.invalidate_cache()
+        with self._cache_lock:
+            self._thumb_cache.clear()
+            self._thumb_links.clear()
+        return {
+            "folder_id": folder_id,
+            "folder_name": resolved_name,
+            "folder_url": f"https://drive.google.com/drive/folders/{folder_id}",
+        }
 
     def _parse_drive_time(self, iso_str: str | None) -> float:
         if not iso_str:
@@ -772,7 +598,7 @@ class GoogleDriveStorageBackend:
 
     def list_items(self) -> list[dict[str, Any]]:
         with self._cache_lock:
-            if time.time() - self._items_cache_ts < 15 and self._items_cache_ts > 0:
+            if time.time() - self._items_cache_ts < 10.0 and self._items_cache_ts > 0:
                 return list(self._items_cache)
 
         cfg = self._get_cfg()
@@ -784,13 +610,17 @@ class GoogleDriveStorageBackend:
         headers = {"Authorization": f"Bearer {token}"}
         raw_files: list[dict[str, Any]] = []
         page_token: str | None = None
+        retried_folder = False
 
         while True:
             params: dict[str, str] = {
                 "q": f"'{folder_id}' in parents and trashed = false",
                 "pageSize": "1000",
+                "supportsAllDrives": "true",
+                "includeItemsFromAllDrives": "true",
                 "fields": (
                     "nextPageToken,files(id,name,mimeType,size,modifiedTime,thumbnailLink,"
+                    "shortcutDetails(targetId,targetMimeType),"
                     "imageMediaMetadata(width,height,rotation),videoMediaMetadata(width,height))"
                 ),
             }
@@ -802,6 +632,16 @@ class GoogleDriveStorageBackend:
                 f"https://www.googleapis.com/drive/v3/files?{qs}",
                 headers=headers,
             )
+            if status == 404 and not retried_folder:
+                retried_folder = True
+                folder_id, resolved_name = self.ensure_folder()
+                cfg = self._get_cfg()
+                cfg.setdefault("gdrive", {})["folder_id"] = folder_id
+                cfg.setdefault("gdrive", {})["folder_name"] = resolved_name
+                self._save_cfg(cfg)
+                raw_files = []
+                page_token = None
+                continue
             if status != 200:
                 raise RuntimeError(f"Erreur Google Drive ({status}): {data}")
             raw_files.extend(data.get("files", []))
@@ -816,6 +656,13 @@ class GoogleDriveStorageBackend:
         for f in raw_files:
             orig_name = f.get("name", "")
             mime_raw = f.get("mimeType", "")
+            file_id = f["id"]
+            if mime_raw == "application/vnd.google-apps.shortcut":
+                sc = f.get("shortcutDetails") or {}
+                if sc.get("targetId"):
+                    file_id = sc["targetId"]
+                    mime_raw = sc.get("targetMimeType") or mime_raw
+
             info = guess_media_info(orig_name, mime_raw)
             if not info:
                 continue
@@ -831,7 +678,6 @@ class GoogleDriveStorageBackend:
             else:
                 seen_names[lower_key] = 1
 
-            file_id = f["id"]
             if f.get("thumbnailLink"):
                 new_thumbs[file_id] = f["thumbnailLink"]
             width, height, orientation = _extract_media_dimensions(f, kind)
@@ -876,6 +722,17 @@ class GoogleDriveStorageBackend:
         content_length: int,
     ) -> dict[str, Any]:
         clean = sanitize_filename(filename)
+        if Path(clean).suffix.lower() not in SUPPORTED_EXTENSIONS and mime_type:
+            base_mime = mime_type.lower().split(";")[0].strip()
+            ext = _FALLBACK_MIME_EXT.get(base_mime) or mimetypes.guess_extension(base_mime)
+            if not ext or ext not in SUPPORTED_EXTENSIONS:
+                if base_mime.startswith("video/"):
+                    ext = ".mp4"
+                elif base_mime.startswith("image/"):
+                    ext = ".jpg"
+            if ext and ext in SUPPORTED_EXTENSIONS:
+                clean = f"{Path(clean).stem}{ext}"
+
         info = guess_media_info(clean, mime_type)
         if not info:
             raise ValueError("Format de fichier non supporté (photos et vidéos uniquement).")
@@ -884,40 +741,51 @@ class GoogleDriveStorageBackend:
         cfg = self._get_cfg()
         folder_id = cfg.get("gdrive", {}).get("folder_id")
         if not folder_id:
-            folder_id = self.ensure_folder()
+            folder_id, resolved_name = self.ensure_folder()
             cfg = self._get_cfg()
             cfg.setdefault("gdrive", {})["folder_id"] = folder_id
+            cfg.setdefault("gdrive", {})["folder_name"] = resolved_name
             self._save_cfg(cfg)
 
         token = self._get_access_token()
-        meta_body = json.dumps({"name": clean, "parents": [folder_id]}).encode("utf-8")
-
-        init_conn = http.client.HTTPSConnection("www.googleapis.com", timeout=30)
-        try:
-            init_conn.request(
-                "POST",
-                "/upload/drive/v3/files?uploadType=resumable&fields=id,name,mimeType,size,modifiedTime",
-                body=meta_body,
-                headers={
-                    "Authorization": f"Bearer {token}",
-                    "Content-Type": "application/json; charset=UTF-8",
-                    "X-Upload-Content-Type": resolved_mime,
-                    "X-Upload-Content-Length": str(content_length),
-                },
-            )
-            init_resp = init_conn.getresponse()
-            init_body = init_resp.read()
-            if init_resp.status not in (200, 201):
-                raise RuntimeError(
-                    f"Initialisation upload Drive refusée ({init_resp.status}): "
-                    f"{init_body.decode('utf-8', errors='replace')}"
+        upload_url = None
+        for attempt in range(2):
+            meta_body = json.dumps({"name": clean, "parents": [folder_id]}).encode("utf-8")
+            init_conn = http.client.HTTPSConnection("www.googleapis.com", timeout=30)
+            try:
+                init_conn.request(
+                    "POST",
+                    "/upload/drive/v3/files?uploadType=resumable&supportsAllDrives=true&fields=id,name,mimeType,size,modifiedTime",
+                    body=meta_body,
+                    headers={
+                        "Authorization": f"Bearer {token}",
+                        "Content-Type": "application/json; charset=UTF-8",
+                        "X-Upload-Content-Type": resolved_mime,
+                        "X-Upload-Content-Length": str(content_length),
+                    },
                 )
-            upload_url = init_resp.getheader("Location")
-            if not upload_url:
-                raise RuntimeError("En-tête Location manquant pour l'upload Google Drive.")
-        finally:
-            init_conn.close()
+                init_resp = init_conn.getresponse()
+                init_body = init_resp.read()
+                if init_resp.status == 404 and attempt == 0:
+                    folder_id, resolved_name = self.ensure_folder()
+                    cfg = self._get_cfg()
+                    cfg.setdefault("gdrive", {})["folder_id"] = folder_id
+                    cfg.setdefault("gdrive", {})["folder_name"] = resolved_name
+                    self._save_cfg(cfg)
+                    continue
+                if init_resp.status not in (200, 201):
+                    raise RuntimeError(
+                        f"Initialisation upload Drive refusée ({init_resp.status}): "
+                        f"{init_body.decode('utf-8', errors='replace')}"
+                    )
+                upload_url = init_resp.getheader("Location")
+                if not upload_url:
+                    raise RuntimeError("En-tête Location manquant pour l'upload Google Drive.")
+                break
+            finally:
+                init_conn.close()
 
+        assert upload_url is not None
         parts = urllib.parse.urlsplit(upload_url)
         path_with_query = parts.path + (f"?{parts.query}" if parts.query else "")
         up_conn = http.client.HTTPSConnection(parts.netloc, timeout=180)
@@ -968,7 +836,7 @@ class GoogleDriveStorageBackend:
             req_headers["Range"] = range_header
 
         host = "www.googleapis.com"
-        path = f"/drive/v3/files/{urllib.parse.quote(item_id)}?alt=media"
+        path = f"/drive/v3/files/{urllib.parse.quote(item_id)}?alt=media&supportsAllDrives=true"
         conn: http.client.HTTPSConnection | None = None
         resp: http.client.HTTPResponse | None = None
         final_host = host
@@ -1101,11 +969,13 @@ class GoogleDriveStorageBackend:
         return data, mime
 
     def delete(self, item_id: str) -> bool:
+        if not self.get_by_id(item_id):
+            return False
         token = self._get_access_token()
         payload = json.dumps({"trashed": True}).encode("utf-8")
         status, _ = self._http_json(
             "PATCH",
-            f"https://www.googleapis.com/drive/v3/files/{urllib.parse.quote(item_id)}",
+            f"https://www.googleapis.com/drive/v3/files/{urllib.parse.quote(item_id)}?supportsAllDrives=true",
             headers={
                 "Authorization": f"Bearer {token}",
                 "Content-Type": "application/json; charset=UTF-8",

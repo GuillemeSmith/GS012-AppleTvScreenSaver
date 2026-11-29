@@ -1,4 +1,4 @@
-"""Lightweight LAN-only media server for Apple TV (Web UI, WebDAV, M3U, Google Drive)."""
+"""Lightweight LAN-only media server for Apple TV (Google Drive Cloud, Web UI, WebDAV, M3U)."""
 
 from __future__ import annotations
 
@@ -26,7 +26,7 @@ import urllib.parse
 import xml.sax.saxutils as xmlutils
 
 from qrcode_svg import generate_qr_svg
-from storage import GoogleDriveStorageBackend, LocalStorageBackend, parse_range_header
+from storage import GoogleDriveStorageBackend, parse_range_header
 
 BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
@@ -92,14 +92,19 @@ class ConfigManager:
         self._config = self._load_or_init(initial_pin_override)
 
     def _load_or_init(self, initial_pin_override: str | None) -> dict[str, Any]:
-        default_medias = str(self.data_dir / "medias")
+        medias_dir = self.data_dir / "medias"
+        if medias_dir.is_dir():
+            try:
+                medias_dir.rmdir()
+            except OSError:
+                pass
         if self.config_path.exists():
             try:
                 with open(self.config_path, "r", encoding="utf-8") as fp:
                     cfg = json.load(fp)
                 if isinstance(cfg, dict):
-                    cfg.setdefault("storage_mode", "local")
-                    cfg.setdefault("local_dir", default_medias)
+                    cfg["storage_mode"] = "gdrive"
+                    cfg.pop("local_dir", None)
                     cfg.setdefault("port", 8090)
                     cfg.setdefault("require_pin_for_read", False)
                     cfg.setdefault(
@@ -139,8 +144,7 @@ class ConfigManager:
         pin = initial_pin_override or "1234"
         salt = secrets.token_hex(16)
         cfg: dict[str, Any] = {
-            "storage_mode": "local",
-            "local_dir": default_medias,
+            "storage_mode": "gdrive",
             "port": 8090,
             "require_pin_for_read": False,
             "pin_salt": salt,
@@ -287,15 +291,10 @@ class AppContext:
         self.config_mgr = config_mgr
         self.port = port
         self.auth = PinAuthManager(config_mgr)
-        cfg = config_mgr.get()
-        self.local_backend = LocalStorageBackend(Path(cfg["local_dir"]))
         self.gdrive_backend = GoogleDriveStorageBackend(config_mgr.get, config_mgr.save)
 
-    def active_backend(self) -> LocalStorageBackend | GoogleDriveStorageBackend:
-        cfg = self.config_mgr.get()
-        if cfg.get("storage_mode") == "gdrive" and self.gdrive_backend.is_connected():
-            return self.gdrive_backend
-        return self.local_backend
+    def active_backend(self) -> GoogleDriveStorageBackend:
+        return self.gdrive_backend
 
 
 class MediaHTTPServer(ThreadingHTTPServer):
@@ -423,6 +422,9 @@ class LANOnlyMediaHandler(BaseHTTPRequestHandler):
     def _stream_item(self, item_id: str, head_only: bool = False) -> None:
         ctx = self._ctx()
         backend = ctx.active_backend()
+        if not backend.is_connected():
+            self._send_bytes(HTTPStatus.NOT_FOUND, b"Not found", "text/plain", head_only=head_only)
+            return
         range_hdr = self.headers.get("Range")
 
         if head_only:
@@ -500,10 +502,13 @@ class LANOnlyMediaHandler(BaseHTTPRequestHandler):
             base_url = f"http://{lan_ip}:{ctx.port}"
         lan_url = f"http://{lan_ip}:{ctx.port}"
         gd = cfg.get("gdrive", {})
-        is_gdrive_active = cfg.get("storage_mode") == "gdrive" and ctx.gdrive_backend.is_connected()
+        is_connected = ctx.gdrive_backend.is_connected()
+        folder_id = str(gd.get("folder_id") or "") if is_connected else ""
+        folder_url = f"https://drive.google.com/drive/folders/{folder_id}" if folder_id else ""
+        scope_mode = str(gd.get("scope_mode") or "app_only") if is_connected else "full"
         is_authed = ctx.auth.is_request_authenticated(self.headers, self.client_address[0])
         can_read = (not cfg.get("require_pin_for_read", False)) or is_authed
-        direct_token = ctx.gdrive_backend.get_direct_access_token() if (is_gdrive_active and can_read) else None
+        direct_token = ctx.gdrive_backend.get_direct_access_token() if (is_connected and can_read) else None
         return {
             "lan_ip": lan_ip,
             "port": ctx.port,
@@ -512,12 +517,14 @@ class LANOnlyMediaHandler(BaseHTTPRequestHandler):
             "webdav_url": f"{lan_url}/webdav/",
             "playlist_url": f"{lan_url}/playlist.m3u",
             "tv_url": f"{lan_url}/tv",
-            "storage_mode": "gdrive" if is_gdrive_active else "local",
-            "configured_storage_mode": cfg.get("storage_mode", "local"),
-            "local_dir": cfg.get("local_dir", ""),
-            "gdrive_connected": ctx.gdrive_backend.is_connected(),
+            "storage_mode": "gdrive",
+            "configured_storage_mode": "gdrive",
+            "gdrive_connected": is_connected,
             "gdrive_folder_name": gd.get("folder_name", "AppleTV-Souvenirs"),
-            "gdrive_scope_mode": gd.get("scope_mode", "app_only"),
+            "gdrive_folder_id": folder_id,
+            "gdrive_folder_url": folder_url,
+            "gdrive_scope_mode": scope_mode,
+            "gdrive_needs_reauth": bool(is_connected and scope_mode != "full"),
             "gdrive_direct_token": direct_token,
             "gdrive_client_id_set": bool(gd.get("client_id")),
             "authenticated": is_authed,
@@ -580,7 +587,7 @@ class LANOnlyMediaHandler(BaseHTTPRequestHandler):
         if is_root_dav or is_webdav_collection:
             prefix = "/" if is_root_dav else "/webdav/"
             responses = [make_prop_response(prefix, "AppleTV Souvenirs", is_dir=True)]
-            if depth != "0":
+            if depth != "0" and backend.is_connected():
                 for item in backend.list_items():
                     quoted = urllib.parse.quote(item["name"])
                     href = f"{prefix}{quoted}"
@@ -611,6 +618,9 @@ class LANOnlyMediaHandler(BaseHTTPRequestHandler):
             return
 
         # Single item PROPFIND under /webdav/<name> or /<name>
+        if not backend.is_connected():
+            self._send_bytes(HTTPStatus.NOT_FOUND, b"Not found", "text/plain")
+            return
         raw_name = req_path[len("/webdav/") :] if req_path.startswith("/webdav/") else req_path.lstrip("/")
         name = urllib.parse.unquote(raw_name)
         item = backend.get_by_name(name)
@@ -701,10 +711,20 @@ class LANOnlyMediaHandler(BaseHTTPRequestHandler):
             if not self._require_read_auth_if_enabled():
                 return
             backend = ctx.active_backend()
+            if not backend.is_connected():
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "items": [],
+                        "total_count": 0,
+                        "total_size": 0,
+                        "storage_mode": "gdrive",
+                        "gdrive_connected": False,
+                    },
+                )
+                return
             if (qs.get("refresh") or [""])[0] in ("1", "true"):
-                inv = getattr(backend, "invalidate_cache", None)
-                if callable(inv):
-                    inv()
+                backend.invalidate_cache()
             try:
                 items = backend.list_items()
             except Exception as exc:
@@ -717,7 +737,8 @@ class LANOnlyMediaHandler(BaseHTTPRequestHandler):
                     "items": items,
                     "total_count": len(items),
                     "total_size": total_size,
-                    "storage_mode": backend.mode,
+                    "storage_mode": "gdrive",
+                    "gdrive_connected": True,
                 },
             )
             return
@@ -725,20 +746,15 @@ class LANOnlyMediaHandler(BaseHTTPRequestHandler):
         if path.startswith("/api/thumb/"):
             if not self._require_read_auth_if_enabled():
                 return
-            item_id = urllib.parse.unquote(path[len("/api/thumb/") :]).split("/")[0]
             backend = ctx.active_backend()
-            if isinstance(backend, GoogleDriveStorageBackend):
-                res = backend.get_thumbnail(item_id)
-                if res:
-                    data, mime = res
-                    self._send_bytes(HTTPStatus.OK, data, mime, {"Cache-Control": "private, max-age=3600"}, head_only=head_only)
-                    return
+            if not backend.is_connected():
                 self._send_bytes(HTTPStatus.NOT_FOUND, b"No thumbnail", "text/plain", head_only=head_only)
                 return
-            # Local backend: serve image directly if image, 404 for video
-            item = backend.get_by_id(item_id)
-            if item and item["kind"] == "image":
-                self._stream_item(item_id, head_only=head_only)
+            item_id = urllib.parse.unquote(path[len("/api/thumb/") :]).split("/")[0]
+            res = backend.get_thumbnail(item_id)
+            if res:
+                data, mime = res
+                self._send_bytes(HTTPStatus.OK, data, mime, {"Cache-Control": "private, max-age=3600"}, head_only=head_only)
                 return
             self._send_bytes(HTTPStatus.NOT_FOUND, b"No thumbnail", "text/plain", head_only=head_only)
             return
@@ -754,7 +770,7 @@ class LANOnlyMediaHandler(BaseHTTPRequestHandler):
             if not self._require_read_auth_if_enabled(webdav=True):
                 return
             backend = ctx.active_backend()
-            items = backend.list_items()
+            items = backend.list_items() if backend.is_connected() else []
             host = self.headers.get("Host") or f"{detect_lan_ip()}:{ctx.port}"
             lines = ["#EXTM3U"]
             for item in items:
@@ -776,11 +792,14 @@ class LANOnlyMediaHandler(BaseHTTPRequestHandler):
                 return
             cfg = ctx.config_mgr.get()
             gd = cfg.get("gdrive", {})
+            is_connected = ctx.gdrive_backend.is_connected()
+            folder_id = str(gd.get("folder_id") or "") if is_connected else ""
+            folder_url = f"https://drive.google.com/drive/folders/{folder_id}" if folder_id else ""
+            scope_mode = str(gd.get("scope_mode") or "app_only") if is_connected else "full"
             self._send_json(
                 HTTPStatus.OK,
                 {
-                    "storage_mode": cfg.get("storage_mode", "local"),
-                    "local_dir": cfg.get("local_dir", ""),
+                    "storage_mode": "gdrive",
                     "require_pin_for_read": bool(cfg.get("require_pin_for_read", False)),
                     "pin_is_default": bool(cfg.get("pin_is_default", False)),
                     "slideshow": cfg.get("slideshow", {}),
@@ -788,8 +807,11 @@ class LANOnlyMediaHandler(BaseHTTPRequestHandler):
                         "client_id": gd.get("client_id", ""),
                         "has_client_secret": bool(gd.get("client_secret")),
                         "folder_name": gd.get("folder_name", "AppleTV-Souvenirs"),
-                        "connected": ctx.gdrive_backend.is_connected(),
-                        "scope_mode": gd.get("scope_mode", "app_only"),
+                        "folder_id": folder_id,
+                        "folder_url": folder_url,
+                        "connected": is_connected,
+                        "scope_mode": scope_mode,
+                        "needs_reauth": bool(is_connected and scope_mode != "full"),
                     },
                 },
             )
@@ -834,17 +856,19 @@ class LANOnlyMediaHandler(BaseHTTPRequestHandler):
         if path in ("/webdav", "/webdav/"):
             if not self._require_read_auth_if_enabled(webdav=True):
                 return
-            items = ctx.active_backend().list_items()
+            backend = ctx.active_backend()
+            items = backend.list_items() if backend.is_connected() else []
             listing = "\n".join(f"<li><a href='/webdav/{urllib.parse.quote(i['name'])}'>{xmlutils.escape(i['name'])}</a></li>" for i in items)
             html_dir = f"<!doctype html><html><meta charset='utf-8'><body><h2>AppleTV Souvenirs WebDAV</h2><ul>{listing}</ul></body></html>"
             self._send_bytes(HTTPStatus.OK, html_dir.encode("utf-8"), "text/html; charset=utf-8", head_only=head_only)
             return
 
         if path.startswith("/webdav/") or (path.count("/") == 1 and not path.startswith("/api/")):
-            raw_name = path[len("/webdav/") :] if path.startswith("/webdav/") else path.lstrip("/")
-            name = urllib.parse.unquote(raw_name)
             backend = ctx.active_backend()
-            item = backend.get_by_name(name)
+            if not backend.is_connected():
+                self._send_bytes(HTTPStatus.NOT_FOUND, b"Not found", "text/plain", head_only=head_only)
+                return
+            raw_name = path[len("/webdav/") :] if path.startswith("/webdav/") else path.lstrip("/")
             if item:
                 if not self._require_read_auth_if_enabled(webdav=True):
                     return
@@ -931,24 +955,8 @@ class LANOnlyMediaHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                 return
             cfg = ctx.config_mgr.get()
-            if "storage_mode" in body:
-                mode = body["storage_mode"]
-                if mode not in ("local", "gdrive"):
-                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Mode de stockage invalide."})
-                    return
-                if mode == "gdrive" and not ctx.gdrive_backend.is_connected():
-                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Connectez d'abord Google Drive."})
-                    return
-                cfg["storage_mode"] = mode
-
-            if "local_dir" in body and isinstance(body["local_dir"], str) and body["local_dir"].strip():
-                new_dir = Path(body["local_dir"].strip()).expanduser()
-                try:
-                    ctx.local_backend.set_directory(new_dir)
-                except OSError as exc:
-                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": f"Dossier invalide : {exc}"})
-                    return
-                cfg["local_dir"] = str(new_dir)
+            cfg["storage_mode"] = "gdrive"
+            cfg.pop("local_dir", None)
 
             if "require_pin_for_read" in body:
                 cfg["require_pin_for_read"] = bool(body["require_pin_for_read"])
@@ -968,11 +976,33 @@ class LANOnlyMediaHandler(BaseHTTPRequestHandler):
                 if incoming.get("layout_mode") in ("mosaic", "single"):
                     ss["layout_mode"] = incoming["layout_mode"]
 
+            folder_spec = ""
+            if "gdrive_folder" in body and isinstance(body["gdrive_folder"], str):
+                folder_spec = body["gdrive_folder"].strip()
+
+            gd = cfg.setdefault("gdrive", {})
+            cur_name = str(gd.get("folder_name") or "").strip()
+            cur_id = str(gd.get("folder_id") or "").strip()
+            needs_live_folder_switch = bool(
+                folder_spec
+                and ctx.gdrive_backend.is_connected()
+                and folder_spec not in (cur_name, cur_id)
+            )
+            if folder_spec and not ctx.gdrive_backend.is_connected():
+                gd["folder_name"] = folder_spec
+
             ctx.config_mgr.save(cfg)
+            if needs_live_folder_switch:
+                try:
+                    ctx.gdrive_backend.set_folder(folder_spec)
+                except (ValueError, RuntimeError) as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                    return
+
             self._send_json(HTTPStatus.OK, {"ok": True, "status": self._build_status_payload()})
             return
 
-        if path == "/api/gdrive/device-start":
+        if path in ("/api/gdrive/device-start", "/api/gdrive/auth-start"):
             if not self._require_write_auth():
                 return
             try:
@@ -982,7 +1012,6 @@ class LANOnlyMediaHandler(BaseHTTPRequestHandler):
                 client_id = str(body.get("client_id") or gd.get("client_id") or "").strip()
                 client_secret = str(body.get("client_secret") or gd.get("client_secret") or "").strip()
                 folder_name = str(body.get("folder_name") or gd.get("folder_name") or "AppleTV-Souvenirs").strip()
-                full_access = bool(body.get("full_access", True))
                 host = self.headers.get("Host") or f"localhost:{ctx.port}"
                 if host.startswith("localhost") or host.startswith("127.0.0.1"):
                     redirect_uri = f"http://{host}/api/gdrive/callback"
@@ -993,7 +1022,7 @@ class LANOnlyMediaHandler(BaseHTTPRequestHandler):
                     client_secret,
                     folder_name,
                     redirect_uri,
-                    full_access=full_access,
+                    full_access=True,
                 )
                 self._send_json(HTTPStatus.OK, result)
             except Exception as exc:
@@ -1043,6 +1072,17 @@ class LANOnlyMediaHandler(BaseHTTPRequestHandler):
         if not self._require_write_auth():
             return
 
+        backend = self._ctx().active_backend()
+        if not backend.is_connected():
+            self.close_connection = True
+            self._send_json(
+                HTTPStatus.BAD_REQUEST,
+                {
+                    "error": "Connectez d'abord votre dossier Google Drive dans ⚙️ Réglages (aucun fichier n'est stocké sur le Raspberry Pi)."
+                },
+            )
+            return
+
         length_hdr = self.headers.get("Content-Length")
         if not length_hdr:
             self._send_json(HTTPStatus.LENGTH_REQUIRED, {"error": "En-tête Content-Length requis."})
@@ -1059,7 +1099,6 @@ class LANOnlyMediaHandler(BaseHTTPRequestHandler):
         qs = urllib.parse.parse_qs(parsed.query)
         filename = (qs.get("name") or [""])[0] or f"media_{int(time.time())}.jpg"
         mime_type = self.headers.get("Content-Type")
-        backend = self._ctx().active_backend()
 
         try:
             item = backend.save_stream(filename, mime_type, self.rfile, content_length)
@@ -1079,8 +1118,12 @@ class LANOnlyMediaHandler(BaseHTTPRequestHandler):
         if not self._require_write_auth():
             return
 
-        item_id = urllib.parse.unquote(parsed.path[len("/api/media/") :]).split("/")[0]
         backend = self._ctx().active_backend()
+        if not backend.is_connected():
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Google Drive n'est pas connecté."})
+            return
+
+        item_id = urllib.parse.unquote(parsed.path[len("/api/media/") :]).split("/")[0]
         try:
             deleted = backend.delete(item_id)
         except Exception as exc:
@@ -1139,7 +1182,7 @@ def main() -> None:
     print(f"  Mode TV       : http://{lan_ip}:{port}/tv", flush=True)
     print(f"  WebDAV        : http://{lan_ip}:{port}/webdav/", flush=True)
     print(f"  Playlist M3U  : http://{lan_ip}:{port}/playlist.m3u", flush=True)
-    print(f"  Stockage      : {ctx.active_backend().mode} ({data_dir})", flush=True)
+    print(f"  Stockage      : Google Drive Cloud (0 Mo local)", flush=True)
     print("=" * 60, flush=True)
 
     def _shutdown(signum: int, frame: Any) -> None:

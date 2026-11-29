@@ -102,6 +102,12 @@ code {
   background: rgba(34, 197, 94, 0.14);
 }
 
+.pill.warn {
+  border-color: rgba(245, 158, 11, 0.55);
+  background: rgba(245, 158, 11, 0.14);
+  color: #fde68a;
+}
+
 .btn {
   display: inline-flex;
   align-items: center;
@@ -272,6 +278,14 @@ code {
 .upload-icon {
   font-size: 2.2rem;
   margin-bottom: 6px;
+}
+
+.upload-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 10px;
+  margin-bottom: 8px;
 }
 
 .progress-panel {

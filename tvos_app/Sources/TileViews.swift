@@ -34,6 +34,30 @@ final class ImageMemoryCache {
         return diskDir.appendingPathComponent("\(hex).jpg", isDirectory: false)
     }
 
+    func prune(keepingIds: Set<String>) {
+        var validStems = Set<String>()
+        for id in keepingIds {
+            for rawKey in [id, "thumb:\(id)"] {
+                let digest = SHA256.hash(data: Data(rawKey.utf8))
+                validStems.insert(digest.map { String(format: "%02x", $0) }.joined())
+            }
+        }
+        let fm = FileManager.default
+        guard let urls = try? fm.contentsOfDirectory(
+            at: diskDir,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        ) else {
+            return
+        }
+        for fileURL in urls {
+            let stem = fileURL.deletingPathExtension().lastPathComponent
+            if !validStems.contains(stem) {
+                try? fm.removeItem(at: fileURL)
+            }
+        }
+    }
+
     @discardableResult
     func prefetch(
         url: URL?,

@@ -2,10 +2,10 @@
 
 Un serveur ultra-léger (**~20 Mo de RAM**, **0 % de CPU au repos**, aucune dépendance externe) conçu pour afficher vos **photos et vidéos** sur votre **Apple TV**, uniquement depuis votre réseau Wi-Fi local, avec :
 
-- 📱 **Page d'ajout Wi-Fi protégée par code PIN** (QR code à scanner depuis n'importe quel téléphone sur le Wi-Fi, glisser-déposer, barre de progression, compatible gros fichiers 4K `.MOV`/`.MP4`/`.HEIC`).
-- ☁️ **Compatible Google Drive 5 To (Google AI Pro)** : envoyez et streamez directement depuis un dossier dédié `AppleTV-Souvenirs` sur votre Google Drive (**0 Mo stocké sur la carte SD du Raspberry Pi**), ou utilisez un simple dossier local.
+- 📱 **Page d'ajout Wi-Fi protégée par code PIN** (QR code à scanner depuis n'importe quel téléphone sur le Wi-Fi, glisser-déposer, barre de progression, envoi direct vers Google Drive).
+- ☁️ **100 % Google Drive Cloud (0 Mo stocké sur le Raspberry Pi)** : synchronisation automatique bidirectionnelle avec votre dossier Google Drive associé (`AppleTV-Souvenirs` ou n'importe quel dossier existant via son URL). Ajoutez ou supprimez vos photos/vidéos indifféremment depuis le serveur ou directement dans Google Drive !
 - 🔒 **Strictement limité au Wi-Fi local** : toute adresse IP publique est automatiquement bloquée (`403 Forbidden`), et l'ajout/suppression/réglages sont protégés par un code PIN (avec blocage anti-bruteforce).
-- 📺 **Compatible Apple TV gratuitement** : serveur **WebDAV** intégré (`/webdav/`), playlist **M3U** (`/playlist.m3u`), et lecteur diaporama plein écran **Ken Burns + Vidéos** (`/tv`).
+- 📺 **Compatible Apple TV gratuitement** : application native tvOS (`tvos_app/`), serveur **WebDAV** intégré (`/webdav/`), playlist **M3U** (`/playlist.m3u`), et lecteur diaporama plein écran **Ken Burns + Vidéos** (`/tv`).
 
 ---
 
@@ -36,17 +36,12 @@ Votre Raspberry Pi qui fait déjà tourner Home Assistant peut héberger ce serv
 
 ---
 
-## Connecter votre stockage Google Drive 5 To (Google AI Pro)
+## Connecter votre stockage Google Drive (100 % Cloud, 0 Mo local)
 
-### Méthode 1 — Directement dans le Cloud (idéal sur Raspberry Pi, 0 Mo local)
 1. Ouvrez l'interface Web → **⚙️ Réglages**.
-2. Sélectionnez **Google Drive Cloud (5 To)**.
-3. Suivez le mini-guide intégré dans la fenêtre Réglages (création d'un projet gratuit sur *Google Cloud Console*, activation de *Google Drive API*, création d'un *ID client OAuth* de type **Téléviseurs et appareils à saisie limitée**).
-4. Entrez votre `Client ID` et `Client Secret` puis cliquez sur **Connecter Google Drive**.
-5. Le serveur utilise uniquement la permission restreinte `drive.file` : il n'a accès qu'à son propre dossier `AppleTV-Souvenirs`.
-
-### Méthode 2 — Via Google Drive pour ordinateur (sur PC Windows uniquement)
-Si vous utilisez déjà *Google Drive pour ordinateur* sur Windows (ex. lecteur `G:\`), laissez le mode sur **Dossier local** et indiquez simplement `G:\Mon Drive\AppleTV-Souvenirs` dans **Réglages**.
+2. Suivez le mini-guide intégré dans la fenêtre Réglages : créez un projet gratuit sur *Google Cloud Console*, activez *Google Drive API*, puis créez un *ID client OAuth* de type **Application de bureau** *(nom donné par Google à la clé OAuth permettant la synchronisation bidirectionnelle complète du dossier — rien n'est installé sur PC et 0 Mo n'est stocké sur le Raspberry Pi)*.
+3. Entrez votre `Client ID` et `Client Secret`, indiquez le nom (ou collez l'URL) de votre dossier Google Drive, puis cliquez sur **Connecter Google Drive**.
+4. Une fois connecté, tout fichier ajouté ou supprimé **directement dans ce dossier Google Drive** ou **via la page Web du serveur** apparaît automatiquement sur le serveur et sur l'Apple TV.
 
 ---
 

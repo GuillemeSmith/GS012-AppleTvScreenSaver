@@ -2,12 +2,18 @@
   const state = {
     status: null,
     items: [],
+    lastSignature: null,
     filter: "all",
     pendingAction: null,
-    pollTimer: null,
   };
 
   const $ = (id) => document.getElementById(id);
+
+  function itemsSignature(list) {
+    return (list || [])
+      .map((it) => `${it.id}:${it.size || 0}:${it.mtime || 0}:${it.name || ""}`)
+      .join("|");
+  }
 
   function formatBytes(bytes) {
     if (!bytes || bytes <= 0) return "0 o";
@@ -48,16 +54,6 @@
 
   function closeModal(id) {
     $(id).classList.add("hidden");
-    if (id === "settings-modal") {
-      stopDevicePoll();
-    }
-  }
-
-  function stopDevicePoll() {
-    if (state.pollTimer) {
-      clearInterval(state.pollTimer);
-      state.pollTimer = null;
-    }
   }
 
   function promptPinThen(action) {
@@ -77,12 +73,44 @@
     state.status = status;
 
     const pill = $("storage-pill");
-    if (status.storage_mode === "gdrive") {
-      pill.textContent = "☁️ Google Drive 5 To";
-      pill.classList.add("ok");
+    const driveAlert = $("gdrive-alert-banner");
+    const driveAlertText = $("gdrive-alert-text");
+    const openDriveBtn = $("open-drive-btn");
+    const folderLabel = status.gdrive_folder_name || "AppleTV-Souvenirs";
+    const folderUrl = status.gdrive_folder_url || "";
+
+    pill.classList.remove("ok", "warn");
+    if (!status.gdrive_connected) {
+      pill.textContent = "⚠️ Drive : Non connecté";
+      pill.classList.add("warn");
+      driveAlertText.innerHTML =
+        "☁️ Connectez votre Google Drive dans <strong>Réglages</strong> pour activer le stockage Cloud (0 Mo sur le Raspberry Pi).";
+      driveAlert.classList.remove("hidden");
+      openDriveBtn.classList.add("hidden");
+    } else if (status.gdrive_needs_reauth) {
+      pill.textContent = "⚠️ Drive : Reconnexion requise";
+      pill.classList.add("warn");
+      driveAlertText.innerHTML =
+        "🔑 Reconnectez Google Drive une fois dans <strong>Réglages</strong> pour voir automatiquement les vidéos ajoutées directement dans Google Drive.";
+      driveAlert.classList.remove("hidden");
+      if (folderUrl) {
+        openDriveBtn.href = folderUrl;
+        openDriveBtn.textContent = `📂 Ouvrir « ${folderLabel} » dans Drive`;
+        openDriveBtn.classList.remove("hidden");
+      } else {
+        openDriveBtn.classList.add("hidden");
+      }
     } else {
-      pill.textContent = "📁 Stockage Local";
-      pill.classList.remove("ok");
+      pill.textContent = `☁️ Google Drive • ${folderLabel}`;
+      pill.classList.add("ok");
+      driveAlert.classList.add("hidden");
+      if (folderUrl) {
+        openDriveBtn.href = folderUrl;
+        openDriveBtn.textContent = `📂 Ouvrir « ${folderLabel} » dans Drive`;
+        openDriveBtn.classList.remove("hidden");
+      } else {
+        openDriveBtn.classList.add("hidden");
+      }
     }
 
     const authBtn = $("auth-btn");
@@ -108,10 +136,17 @@
     try {
       const url = forceRefresh ? "/api/media?refresh=1" : "/api/media";
       const data = await apiJson(url);
-      state.items = data.items || [];
-      renderGallery();
+      const nextItems = data.items || [];
+      const nextSig = itemsSignature(nextItems);
+      if (nextSig !== state.lastSignature || forceRefresh) {
+        state.items = nextItems;
+        state.lastSignature = nextSig;
+        renderGallery();
+      }
     } catch (err) {
       if (err.status === 401) {
+        state.items = [];
+        state.lastSignature = null;
         $("gallery-grid").innerHTML = "";
         $("empty-state").classList.remove("hidden");
         $("empty-state").innerHTML = "<p>🔒 Mode privé activé : déverrouillez avec le code PIN pour afficher la galerie.</p>";
@@ -132,14 +167,16 @@
     if (filtered.length === 0) {
       grid.innerHTML = "";
       empty.classList.remove("hidden");
-      empty.innerHTML = "<p>Aucun média dans cette vue. Ajoutez vos photos ou vidéos ci-dessus !</p>";
+      if (state.status && !state.status.gdrive_connected) {
+        empty.innerHTML = "<p>☁️ Google Drive n'est pas encore connecté. Ouvrez <strong>⚙️ Réglages</strong> pour lier votre dossier Google Drive.</p>";
+      } else {
+        empty.innerHTML = "<p>Aucun média dans cette vue. Ajoutez vos photos ou vidéos ici ou directement dans Google Drive !</p>";
+      }
       return;
     }
 
     empty.classList.add("hidden");
     grid.innerHTML = "";
-
-    const isGdrive = state.status && state.status.storage_mode === "gdrive";
 
     for (const item of filtered) {
       const card = document.createElement("div");
@@ -152,12 +189,13 @@
         const img = document.createElement("img");
         img.loading = "lazy";
         img.alt = item.name;
-        img.src = isGdrive ? `/api/thumb/${encodeURIComponent(item.id)}` : `/media/${encodeURIComponent(item.id)}`;
+        img.src = `/api/thumb/${encodeURIComponent(item.id)}`;
         img.onerror = () => {
+          img.onerror = null;
           img.src = `/media/${encodeURIComponent(item.id)}`;
         };
         wrap.appendChild(img);
-      } else if (isGdrive) {
+      } else {
         const img = document.createElement("img");
         img.loading = "lazy";
         img.alt = item.name;
@@ -166,13 +204,6 @@
           wrap.innerHTML = '<div class="video-placeholder">🎬</div>';
         };
         wrap.appendChild(img);
-      } else {
-        const vid = document.createElement("video");
-        vid.preload = "metadata";
-        vid.muted = true;
-        vid.playsInline = true;
-        vid.src = `/media/${encodeURIComponent(item.id)}#t=0.5`;
-        wrap.appendChild(vid);
       }
 
       const badge = document.createElement("span");
@@ -350,12 +381,6 @@
     promptPinThen(async () => {
       try {
         const s = await apiJson("/api/settings");
-        const mode = s.storage_mode || "local";
-        document.querySelectorAll('input[name="storage_mode"]').forEach((r) => {
-          r.checked = r.value === mode;
-        });
-        toggleStorageBoxes(mode);
-        $("local-dir-input").value = s.local_dir || "";
         $("require-pin-read").checked = !!s.require_pin_for_read;
 
         const ss = s.slideshow || {};
@@ -371,10 +396,8 @@
         $("gd-client-secret").value = "";
         $("gd-client-secret").placeholder = gd.has_client_secret ? "•••••••• (déjà enregistré)" : "GOCSPX-...";
         $("gd-folder-name").value = gd.folder_name || "AppleTV-Souvenirs";
-        $("gd-full-access").checked = gd.scope_mode ? gd.scope_mode === "full" : true;
-        updateGdriveStatusBadge(!!gd.connected, gd.scope_mode);
+        updateGdriveStatusBadge(!!gd.connected, gd.scope_mode, gd.folder_url, gd.folder_name);
 
-        $("gd-device-box").classList.add("hidden");
         $("gd-code-box").classList.add("hidden");
         $("gdrive-error").classList.add("hidden");
         $("settings-msg").textContent = "";
@@ -392,26 +415,32 @@
     });
   }
 
-  function updateGdriveStatusBadge(connected, scopeMode) {
+  function updateGdriveStatusBadge(connected, scopeMode, folderUrl = "", folderName = "") {
     const badge = $("gdrive-status-badge");
     const disBtn = $("gdrive-disconnect-btn");
+    const openLink = $("gd-open-folder-link");
+    badge.classList.remove("ok", "warn");
     if (connected) {
-      badge.textContent =
-        scopeMode === "full"
-          ? "✓ Connecté (App + Google Drive direct)"
-          : "✓ Connecté (Ajouts via cette page uniquement — cochez l'option ci-dessous et reconnectez pour lire aussi Drive direct)";
-      badge.classList.add("ok");
+      if (scopeMode === "full") {
+        badge.textContent = `✓ Connecté (${folderName || "AppleTV-Souvenirs"} — synchronisation directe active)`;
+        badge.classList.add("ok");
+      } else {
+        badge.textContent =
+          "⚠️ Reconnexion requise : cliquez sur Connecter Google Drive pour autoriser la lecture des vidéos ajoutées directement dans Drive";
+        badge.classList.add("warn");
+      }
+      if (folderUrl) {
+        openLink.href = folderUrl;
+        openLink.classList.remove("hidden");
+      } else {
+        openLink.classList.add("hidden");
+      }
       disBtn.classList.remove("hidden");
     } else {
       badge.textContent = "Non connecté";
-      badge.classList.remove("ok");
+      openLink.classList.add("hidden");
       disBtn.classList.add("hidden");
     }
-  }
-
-  function toggleStorageBoxes(mode) {
-    $("local-settings-box").classList.toggle("hidden", mode !== "local");
-    $("gdrive-settings-box").classList.toggle("hidden", mode !== "gdrive");
   }
 
   function setupEvents() {
@@ -458,7 +487,11 @@
     $("appletv-btn").addEventListener("click", () => openModal("appletv-modal"));
     $("settings-btn").addEventListener("click", openSettingsModal);
     $("banner-settings-btn").addEventListener("click", openSettingsModal);
-    $("refresh-btn").addEventListener("click", () => loadMedia(true));
+    $("gdrive-alert-btn").addEventListener("click", openSettingsModal);
+    $("refresh-btn").addEventListener("click", async () => {
+      await loadStatus();
+      await loadMedia(true);
+    });
 
     $("copy-lan-btn").addEventListener("click", () => copyText($("lan-url-text").textContent, $("copy-lan-btn")));
     document.querySelectorAll(".copy-target").forEach((btn) => {
@@ -499,21 +532,15 @@
       }
     });
 
-    document.querySelectorAll('input[name="storage_mode"]').forEach((r) => {
-      r.addEventListener("change", () => toggleStorageBoxes(r.value));
-    });
-
     $("save-settings-btn").addEventListener("click", async () => {
       const msg = $("settings-msg");
       msg.textContent = "Enregistrement...";
-      const mode = document.querySelector('input[name="storage_mode"]:checked').value;
       try {
-        await apiJson("/api/settings", {
+        const res = await apiJson("/api/settings", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
-            storage_mode: mode,
-            local_dir: $("local-dir-input").value.trim(),
+            gdrive_folder: $("gd-folder-name").value.trim(),
             require_pin_for_read: $("require-pin-read").checked,
             slideshow: {
               layout_mode: $("ss-layout").value || "mosaic",
@@ -525,9 +552,14 @@
             },
           }),
         });
+        const st = res.status || {};
+        if (st.gdrive_folder_name) {
+          $("gd-folder-name").value = st.gdrive_folder_name;
+        }
+        updateGdriveStatusBadge(!!st.gdrive_connected, st.gdrive_scope_mode, st.gdrive_folder_url, st.gdrive_folder_name);
         msg.textContent = "✓ Réglages enregistrés";
         await loadStatus();
-        await loadMedia();
+        await loadMedia(true);
       } catch (err) {
         msg.textContent = `✕ ${err.message}`;
       }
@@ -557,7 +589,6 @@
     $("gdrive-connect-btn").addEventListener("click", async () => {
       const errEl = $("gdrive-error");
       errEl.classList.add("hidden");
-      stopDevicePoll();
       try {
         const res = await apiJson("/api/gdrive/device-start", {
           method: "POST",
@@ -566,43 +597,11 @@
             client_id: $("gd-client-id").value.trim(),
             client_secret: $("gd-client-secret").value.trim(),
             folder_name: $("gd-folder-name").value.trim() || "AppleTV-Souvenirs",
-            full_access: $("gd-full-access").checked,
+            full_access: true,
           }),
         });
-
-        if (res.mode === "device") {
-          $("gd-code-box").classList.add("hidden");
-          $("gd-device-box").classList.remove("hidden");
-          $("gd-verify-link").href = res.verification_url;
-          $("gd-verify-link").textContent = res.verification_url;
-          $("gd-user-code").textContent = res.user_code;
-          $("gd-poll-status").textContent = "En attente de votre validation sur Google...";
-          const intervalMs = Math.max(3, res.interval || 5) * 1000;
-          state.pollTimer = setInterval(async () => {
-            try {
-              const p = await apiJson("/api/gdrive/device-poll", { method: "POST" });
-              if (p.status === "connected") {
-                stopDevicePoll();
-                $("gd-device-box").classList.add("hidden");
-                updateGdriveStatusBadge(true, p.scope_mode);
-                await loadStatus();
-                await loadMedia();
-              } else if (p.status !== "pending") {
-                stopDevicePoll();
-                errEl.textContent = p.error || "Erreur d'autorisation Google";
-                errEl.classList.remove("hidden");
-              }
-            } catch (pollErr) {
-              stopDevicePoll();
-              errEl.textContent = pollErr.message;
-              errEl.classList.remove("hidden");
-            }
-          }, intervalMs);
-        } else {
-          $("gd-device-box").classList.add("hidden");
-          $("gd-code-box").classList.remove("hidden");
-          $("gd-auth-link").href = res.auth_url;
-        }
+        $("gd-code-box").classList.remove("hidden");
+        $("gd-auth-link").href = res.auth_url;
       } catch (err) {
         errEl.textContent = err.message;
         errEl.classList.remove("hidden");
@@ -620,9 +619,12 @@
         });
         $("gd-code-box").classList.add("hidden");
         $("gd-auth-code-input").value = "";
-        updateGdriveStatusBadge(true, res.scope_mode);
+        if (res.folder_name) {
+          $("gd-folder-name").value = res.folder_name;
+        }
+        updateGdriveStatusBadge(true, res.scope_mode, res.folder_url, res.folder_name);
         await loadStatus();
-        await loadMedia();
+        await loadMedia(true);
       } catch (err) {
         errEl.textContent = err.message;
         errEl.classList.remove("hidden");
@@ -630,13 +632,11 @@
     });
 
     $("gdrive-disconnect-btn").addEventListener("click", async () => {
-      if (!confirm("Déconnecter Google Drive et revenir au stockage local ?")) return;
+      if (!confirm("Déconnecter ce dossier Google Drive ?")) return;
       await apiJson("/api/gdrive/disconnect", { method: "POST" });
       updateGdriveStatusBadge(false);
-      document.querySelector('input[name="storage_mode"][value="local"]').checked = true;
-      toggleStorageBoxes("local");
       await loadStatus();
-      await loadMedia();
+      await loadMedia(true);
     });
   }
 
@@ -657,6 +657,17 @@
     setupEvents();
     await loadStatus();
     await loadMedia();
+    setInterval(() => {
+      if (document.visibilityState === "visible") {
+        loadMedia(false);
+      }
+    }, 15000);
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible") {
+        loadStatus().catch(() => {});
+        loadMedia(true);
+      }
+    });
   }
 
   init();

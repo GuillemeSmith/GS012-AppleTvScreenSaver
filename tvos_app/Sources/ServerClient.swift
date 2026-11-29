@@ -17,7 +17,7 @@ final class ServerClient: ObservableObject {
     @Published var errorMessage: String?
     @Published var isPaused = false
     @Published var localMuteOverride: Bool?
-    @Published var storageMode: String = "local"
+    @Published var storageMode: String = "gdrive"
     @Published private(set) var directDriveToken: String?
 
     var activeDirectDriveToken: String? {
@@ -116,7 +116,7 @@ final class ServerClient: ObservableObject {
         Task {
             await syncFromServer(forceInitialAdvance: true)
         }
-        syncTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
+        syncTimer = Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 await self?.syncFromServer(forceInitialAdvance: false)
             }
@@ -269,19 +269,51 @@ final class ServerClient: ObservableObject {
                 }
             }
 
-            let changed = newItems.count != items.count || zip(newItems, items).contains { $0.id != $1.id }
+            let changed = newItems.count != items.count || zip(newItems, items).contains {
+                $0.id != $1.id || $0.size != $1.size || $0.mtime != $1.mtime || $0.name != $1.name
+            }
             if changed {
+                let previousIds = Set(items.map { $0.id })
+                let validIds = Set(newItems.map { $0.id })
+                let newlyAdded = previousIds.isEmpty ? [] : newItems.filter { !previousIds.contains($0.id) }
                 let current = activeSlide
+
+                Task.detached(priority: .utility) {
+                    await VideoDiskCache.shared.prune(keepingIds: validIds)
+                    ImageMemoryCache.shared.prune(keepingIds: validIds)
+                }
+
                 items = newItems
                 buildOrder()
+                if !newlyAdded.isEmpty {
+                    let newIdSet = Set(newlyAdded.map { $0.id })
+                    remainingQueue.removeAll { newIdSet.contains($0.id) }
+                    remainingQueue.insert(contentsOf: newlyAdded, at: 0)
+                }
                 preloadedNextSlide = nil
-                if let current, !forceInitialAdvance {
-                    slideHistory = [current]
-                    historyIdx = 0
-                } else {
+                preloadTask?.cancel()
+
+                if newItems.isEmpty {
+                    slideHistory.removeAll()
+                    historyIdx = -1
+                    deckA = nil
+                    deckB = nil
+                    clearSlideTimers()
+                } else if forceInitialAdvance || current == nil || (current?.tiles.contains(where: { !validIds.contains($0.id) }) == true) {
                     slideHistory.removeAll()
                     historyIdx = -1
                     showStep(1)
+                } else if let current {
+                    slideHistory = [current]
+                    historyIdx = 0
+                    if !newlyAdded.isEmpty {
+                        let nextSlide = composeNextSlide()
+                        preloadedNextSlide = nextSlide
+                        preloadTask = Task { [weak self] in
+                            guard let self else { return }
+                            await self.preloadSlideAssets(nextSlide)
+                        }
+                    }
                 }
             } else if forceInitialAdvance && activeSlide == nil && !items.isEmpty {
                 showStep(1)

@@ -757,15 +757,48 @@
                 orientationMap.set(it.id, it.orientation);
               }
             });
-            const changed = newItems.length !== items.length || newItems.some((it, idx) => !items[idx] || it.id !== items[idx].id);
+            const changed =
+              newItems.length !== items.length ||
+              newItems.some((it, idx) => {
+                const prev = items[idx];
+                return !prev || it.id !== prev.id || it.size !== prev.size || it.mtime !== prev.mtime || it.name !== prev.name;
+              });
             if (changed) {
-              const hadRendered = historyIdx >= 0;
+              const previousIds = new Set(items.map((it) => it.id));
+              const validIds = new Set(newItems.map((it) => it.id));
+              const newlyAdded = previousIds.size ? newItems.filter((it) => !previousIds.has(it.id)) : [];
+              const currentSlide = historyIdx >= 0 ? slideHistory[historyIdx] : null;
+              const currentHasDeleted = !!(currentSlide && currentSlide.tiles.some((t) => !validIds.has(t.id)));
+
               items = newItems;
               buildOrder();
+              if (newlyAdded.length) {
+                const newIdSet = new Set(newlyAdded.map((it) => it.id));
+                remainingQueue = [...newlyAdded, ...remainingQueue.filter((it) => !newIdSet.has(it.id))];
+              }
               slideHistory = [];
               historyIdx = -1;
-              if (firstLoad || !hadRendered) {
+
+              if (!items.length) {
+                clearTimers();
+                layers.forEach((layer) => {
+                  layer.querySelectorAll("video").forEach((v) => {
+                    try {
+                      v.pause();
+                      v.removeAttribute("src");
+                      v.load();
+                    } catch {}
+                  });
+                  layer.innerHTML = "";
+                  layer.classList.remove("active");
+                });
+                emptyEl.classList.remove("hidden");
+              } else if (firstLoad || !currentSlide || currentHasDeleted) {
+                emptyEl.classList.add("hidden");
                 showStep(1);
+              } else {
+                slideHistory = [currentSlide];
+                historyIdx = 0;
               }
             } else if (firstLoad && !items.length) {
               emptyEl.classList.remove("hidden");
@@ -819,7 +852,7 @@
 
       bumpIdle();
       setInterval(updateClock, 10000);
-      setInterval(() => syncFromServer(false), 30000);
+      setInterval(() => syncFromServer(false), 15000);
       syncFromServer(true);
     })();
   </script>

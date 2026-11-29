@@ -13,7 +13,7 @@ final class DirectDriveSession: NSObject, URLSessionTaskDelegate {
     static func directDriveMediaRequest(fileId: String, token: String, timeout: TimeInterval = 60) -> URLRequest? {
         guard !fileId.isEmpty, !token.isEmpty else { return nil }
         let encodedId = fileId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? fileId
-        guard let url = URL(string: "https://www.googleapis.com/drive/v3/files/\(encodedId)?alt=media") else {
+        guard let url = URL(string: "https://www.googleapis.com/drive/v3/files/\(encodedId)?alt=media&supportsAllDrives=true") else {
             return nil
         }
         var req = URLRequest(url: url)
@@ -42,7 +42,9 @@ actor VideoDiskCache {
 
     private let cacheDir: URL
     private let maxCacheBytes: Int64 = 1_500 * 1024 * 1024
-    private let allowedVideoExtensions: Set<String> = ["mov", "mp4", "m4v", "webm", "mkv", "avi"]
+    private let allowedVideoExtensions: Set<String> = [
+        "mov", "mp4", "m4v", "webm", "mkv", "avi", "3gp", "mts", "m2ts", "mpg", "mpeg", "ogv"
+    ]
     private var inFlight: [String: Task<URL?, Never>] = [:]
 
     init() {
@@ -56,6 +58,31 @@ actor VideoDiskCache {
         let rawExt = (fileName as NSString).pathExtension.lowercased()
         let ext = allowedVideoExtensions.contains(rawExt) ? rawExt : "mp4"
         return cacheDir.appendingPathComponent("\(hex).\(ext)", isDirectory: false)
+    }
+
+    func prune(keepingIds: Set<String>) {
+        let validStems = Set(keepingIds.map { id -> String in
+            let digest = SHA256.hash(data: Data(id.utf8))
+            return digest.map { String(format: "%02x", $0) }.joined()
+        })
+        let inFlightStems = Set(inFlight.keys.map { id -> String in
+            let digest = SHA256.hash(data: Data(id.utf8))
+            return digest.map { String(format: "%02x", $0) }.joined()
+        })
+        let fm = FileManager.default
+        guard let urls = try? fm.contentsOfDirectory(
+            at: cacheDir,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        ) else {
+            return
+        }
+        for fileURL in urls {
+            let stem = fileURL.deletingPathExtension().lastPathComponent
+            if !validStems.contains(stem) && !inFlightStems.contains(stem) {
+                try? fm.removeItem(at: fileURL)
+            }
+        }
     }
 
     nonisolated func cachedFileURL(itemId: String, fileName: String, expectedSize: Int64) -> URL? {

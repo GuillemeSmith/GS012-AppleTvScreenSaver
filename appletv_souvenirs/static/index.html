@@ -12,11 +12,11 @@
       <span class="brand-icon" aria-hidden="true">📺</span>
       <div>
         <h1>Apple TV Souvenirs</h1>
-        <p class="subtitle">Serveur local Wi-Fi uniquement</p>
+        <p class="subtitle">Synchronisé avec Google Drive • 0 Mo sur le Raspberry Pi</p>
       </div>
     </div>
     <div class="topbar-actions">
-      <span id="storage-pill" class="pill">📁 Stockage Local</span>
+      <span id="storage-pill" class="pill">☁️ Google Drive</span>
       <button id="auth-btn" class="btn btn-secondary" type="button">🔒 Verrouillé</button>
       <a class="btn btn-primary" href="/tv" target="_blank" rel="noopener">▶ Mode TV</a>
       <button id="appletv-btn" class="btn btn-secondary" type="button">📡 Apple TV</button>
@@ -28,6 +28,11 @@
     <div id="default-pin-banner" class="banner warning hidden">
       <span>⚠️ Code PIN par défaut actif (<code>1234</code>). Changez-le dans <strong>Réglages</strong> pour sécuriser l'ajout et la suppression.</span>
       <button id="banner-settings-btn" class="btn btn-small" type="button">Changer le PIN</button>
+    </div>
+
+    <div id="gdrive-alert-banner" class="banner warning hidden">
+      <span id="gdrive-alert-text">☁️ Connectez votre Google Drive dans <strong>Réglages</strong> pour activer le stockage Cloud (0 Mo sur le Raspberry Pi).</span>
+      <button id="gdrive-alert-btn" class="btn btn-small" type="button">Configurer Google Drive</button>
     </div>
 
     <section class="top-grid">
@@ -47,12 +52,15 @@
       </div>
 
       <div id="drop-zone" class="card upload-card">
-        <input id="file-input" type="file" multiple accept="image/*,video/*,.heic,.heif,.mov,.mp4,.m4v,.mkv,.avi,.webp" hidden>
-        <div class="upload-icon" aria-hidden="true">📸</div>
+        <input id="file-input" type="file" multiple accept="image/*,video/*,.heic,.heif,.mov,.mp4,.m4v,.mkv,.avi,.webp,.3gp,.mts,.m2ts,.mpg,.mpeg,.ogv" hidden>
+        <div class="upload-icon" aria-hidden="true">☁️</div>
         <h2>Ajouter des photos &amp; vidéos</h2>
-        <p>Glissez-déposez vos fichiers ici ou choisissez depuis votre appareil.</p>
-        <button id="pick-files-btn" class="btn btn-primary btn-large" type="button">Choisir des fichiers</button>
-        <p class="hint">Envoi direct en flux continu (compatible gros fichiers 4K &amp; iPhone HEIC/MOV)</p>
+        <p>Déposez ici pour envoyer directement vers Google Drive (<strong>0 Mo</strong> sur le Pi), ou ajoutez-les directement dans le dossier Drive associé.</p>
+        <div class="upload-actions">
+          <button id="pick-files-btn" class="btn btn-primary btn-large" type="button">Choisir des fichiers</button>
+          <a id="open-drive-btn" class="btn btn-secondary btn-large hidden" href="#" target="_blank" rel="noopener">📂 Ouvrir le dossier Google Drive</a>
+        </div>
+        <p class="hint">Tout ajout ou suppression dans Google Drive met automatiquement à jour ce serveur et l'Apple TV.</p>
       </div>
     </section>
 
@@ -173,51 +181,25 @@
       </div>
       <div class="modal-body settings-body">
         <section class="settings-section">
-          <h4>1. Stockage des photos &amp; vidéos</h4>
-          <div class="radio-group">
-            <label class="radio-card">
-              <input type="radio" name="storage_mode" value="local" checked>
-              <div>
-                <strong>Dossier local (PC ou Raspberry Pi)</strong>
-                <p>Zéro compte requis. Peut aussi pointer vers votre dossier Google Drive Desktop (ex: <code>G:\Mon Drive\AppleTV-Souvenirs</code>).</p>
-              </div>
-            </label>
-            <label class="radio-card">
-              <input type="radio" name="storage_mode" value="gdrive">
-              <div>
-                <strong>Google Drive Cloud (5 To — 0 Mo sur le serveur)</strong>
-                <p>Utilise directement votre abonnement Google AI Pro (5 To). Idéal sur Raspberry Pi pour ne pas remplir la carte SD.</p>
-              </div>
-            </label>
-          </div>
+          <h4>1. Dossier Google Drive associé (0 Mo sur le Raspberry Pi)</h4>
+          <p class="hint" style="margin:0 0 12px">100 % des photos et vidéos sont stockées dans votre Google Drive (0 Mo sur la carte SD du Raspberry Pi). Vous pouvez ajouter ou supprimer des vidéos indifféremment depuis cette page ou directement dans Google Drive.</p>
 
-          <div id="local-settings-box" class="sub-box">
-            <label class="field">
-              <span>Chemin du dossier local</span>
-              <input id="local-dir-input" type="text" placeholder="/data/medias">
-            </label>
-          </div>
-
-          <div id="gdrive-settings-box" class="sub-box hidden">
-            <div class="gdrive-status-row">
+          <div id="gdrive-settings-box" class="sub-box">
+            <div class="gdrive-status-row" style="flex-wrap:wrap">
               <span id="gdrive-status-badge" class="pill">Non connecté</span>
+              <a id="gd-open-folder-link" class="btn btn-secondary btn-small hidden" href="#" target="_blank" rel="noopener">📂 Ouvrir dans Google Drive</a>
               <button id="gdrive-disconnect-btn" class="btn btn-danger btn-small hidden" type="button">Déconnecter</button>
             </div>
             <details class="mini-guide">
-              <summary>Comment connecter votre Google Drive 5 To (gratuit, 3 min)</summary>
+              <summary>Comment connecter votre Google Drive (gratuit, 3 min)</summary>
               <ol>
                 <li>Ouvrez <a href="https://console.cloud.google.com/" target="_blank" rel="noopener">Google Cloud Console</a> et créez un projet gratuit.</li>
                 <li>Dans <em>API et services → Bibliothèque</em>, activez <strong>Google Drive API</strong>.</li>
-                <li>Dans <em>Écran de consentement OAuth</em>, choisissez <strong>Externe</strong>, ajoutez votre email en <em>Utilisateur test</em>.</li>
-                <li>Dans <em>Identifiants → Créer → ID client OAuth</em>, choisissez <strong>Application de bureau</strong> *(recommandé : permet d'ajouter vos photos/vidéos aussi directement dans Google Drive !)*.</li>
+                <li>Dans <em>Écran de consentement OAuth</em>, choisissez <strong>Externe</strong>, ajoutez votre email dans <em>Utilisateurs tests</em>.</li>
+                <li>Dans <em>Identifiants → Créer → ID client OAuth</em>, sélectionnez le type nommé <strong>Application de bureau</strong> chez Google *(ce n'est qu'un nom de clé OAuth chez Google — rien à installer sur PC et 0 Mo stocké sur le Pi — indispensable pour que Google Drive permette au serveur de voir aussi les vidéos ajoutées directement dans Drive)*.</li>
                 <li>Copiez le <strong>Client ID</strong> et le <strong>Client Secret</strong> ci-dessous puis cliquez sur <strong>Connecter Google Drive</strong>.</li>
               </ol>
-              <p class="hint">En mode <em>Application de bureau</em>, vous pouvez déposer vos photos/vidéos indifféremment depuis cette page web ou directement dans votre dossier <code>AppleTV-Souvenirs</code> sur Google Drive.</p>
             </details>
-            <label class="checkbox-row" style="margin-bottom:10px">
-              <input id="gd-full-access" type="checkbox" checked>
-              <span>Lire aussi les photos/vidéos ajoutées directement dans Google Drive (requiert <strong>Application de bureau</strong>)</span>
-            </label>
             <div class="grid-2">
               <label class="field">
                 <span>Client ID Google</span>
@@ -229,16 +211,11 @@
               </label>
             </div>
             <label class="field">
-              <span>Nom du dossier sur Google Drive</span>
-              <input id="gd-folder-name" type="text" value="AppleTV-Souvenirs">
+              <span>Nom du dossier ou URL Google Drive associée</span>
+              <input id="gd-folder-name" type="text" value="AppleTV-Souvenirs" placeholder="AppleTV-Souvenirs ou https://drive.google.com/drive/folders/...">
             </label>
+            <p class="hint" style="margin:-4px 0 12px">Astuce : entrez un nom (ex. <code>AppleTV-Souvenirs</code>) ou collez directement l'URL d'un dossier Google Drive existant, puis cliquez sur <strong>Enregistrer</strong> pour changer de dossier à chaud.</p>
             <button id="gdrive-connect-btn" class="btn btn-primary" type="button">Connecter Google Drive</button>
-
-            <div id="gd-device-box" class="auth-flow-box hidden">
-              <p>Ouvrez <a id="gd-verify-link" href="https://www.google.com/device" target="_blank" rel="noopener">https://www.google.com/device</a> et entrez ce code :</p>
-              <div id="gd-user-code" class="device-code">----</div>
-              <p class="hint" id="gd-poll-status">En attente de votre validation sur Google...</p>
-            </div>
 
             <div id="gd-code-box" class="auth-flow-box hidden">
               <p>1. Ouvrez le lien d'autorisation Google ci-dessous et validez l'accès :</p>
