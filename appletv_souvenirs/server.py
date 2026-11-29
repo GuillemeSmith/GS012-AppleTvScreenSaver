@@ -500,6 +500,10 @@ class LANOnlyMediaHandler(BaseHTTPRequestHandler):
             base_url = f"http://{lan_ip}:{ctx.port}"
         lan_url = f"http://{lan_ip}:{ctx.port}"
         gd = cfg.get("gdrive", {})
+        is_gdrive_active = cfg.get("storage_mode") == "gdrive" and ctx.gdrive_backend.is_connected()
+        is_authed = ctx.auth.is_request_authenticated(self.headers, self.client_address[0])
+        can_read = (not cfg.get("require_pin_for_read", False)) or is_authed
+        direct_token = ctx.gdrive_backend.get_direct_access_token() if (is_gdrive_active and can_read) else None
         return {
             "lan_ip": lan_ip,
             "port": ctx.port,
@@ -508,13 +512,15 @@ class LANOnlyMediaHandler(BaseHTTPRequestHandler):
             "webdav_url": f"{lan_url}/webdav/",
             "playlist_url": f"{lan_url}/playlist.m3u",
             "tv_url": f"{lan_url}/tv",
-            "storage_mode": "gdrive" if (cfg.get("storage_mode") == "gdrive" and ctx.gdrive_backend.is_connected()) else "local",
+            "storage_mode": "gdrive" if is_gdrive_active else "local",
             "configured_storage_mode": cfg.get("storage_mode", "local"),
             "local_dir": cfg.get("local_dir", ""),
             "gdrive_connected": ctx.gdrive_backend.is_connected(),
             "gdrive_folder_name": gd.get("folder_name", "AppleTV-Souvenirs"),
+            "gdrive_scope_mode": gd.get("scope_mode", "app_only"),
+            "gdrive_direct_token": direct_token,
             "gdrive_client_id_set": bool(gd.get("client_id")),
-            "authenticated": ctx.auth.is_request_authenticated(self.headers, self.client_address[0]),
+            "authenticated": is_authed,
             "pin_is_default": bool(cfg.get("pin_is_default", False)),
             "require_pin_for_read": bool(cfg.get("require_pin_for_read", False)),
             "slideshow": cfg.get("slideshow", {}),
@@ -695,6 +701,10 @@ class LANOnlyMediaHandler(BaseHTTPRequestHandler):
             if not self._require_read_auth_if_enabled():
                 return
             backend = ctx.active_backend()
+            if (qs.get("refresh") or [""])[0] in ("1", "true"):
+                inv = getattr(backend, "invalidate_cache", None)
+                if callable(inv):
+                    inv()
             try:
                 items = backend.list_items()
             except Exception as exc:
@@ -779,6 +789,7 @@ class LANOnlyMediaHandler(BaseHTTPRequestHandler):
                         "has_client_secret": bool(gd.get("client_secret")),
                         "folder_name": gd.get("folder_name", "AppleTV-Souvenirs"),
                         "connected": ctx.gdrive_backend.is_connected(),
+                        "scope_mode": gd.get("scope_mode", "app_only"),
                     },
                 },
             )
@@ -971,9 +982,19 @@ class LANOnlyMediaHandler(BaseHTTPRequestHandler):
                 client_id = str(body.get("client_id") or gd.get("client_id") or "").strip()
                 client_secret = str(body.get("client_secret") or gd.get("client_secret") or "").strip()
                 folder_name = str(body.get("folder_name") or gd.get("folder_name") or "AppleTV-Souvenirs").strip()
+                full_access = bool(body.get("full_access", True))
                 host = self.headers.get("Host") or f"localhost:{ctx.port}"
-                redirect_uri = f"http://{host}/api/gdrive/callback"
-                result = ctx.gdrive_backend.start_auth(client_id, client_secret, folder_name, redirect_uri)
+                if host.startswith("localhost") or host.startswith("127.0.0.1"):
+                    redirect_uri = f"http://{host}/api/gdrive/callback"
+                else:
+                    redirect_uri = f"http://localhost:{ctx.port}/api/gdrive/callback"
+                result = ctx.gdrive_backend.start_auth(
+                    client_id,
+                    client_secret,
+                    folder_name,
+                    redirect_uri,
+                    full_access=full_access,
+                )
                 self._send_json(HTTPStatus.OK, result)
             except Exception as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})

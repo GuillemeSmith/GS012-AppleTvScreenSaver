@@ -574,7 +574,7 @@
             }
 
             const img = document.createElement("img");
-            img.className = `fg kenburns-${(slideCounter + idx) % 4}`;
+            img.className = "fg";
             img.src = url;
             img.alt = item.name;
             img.onload = () => {
@@ -614,7 +614,7 @@
             const newUrl = `/media/${encodeURIComponent(nextPhoto.id)}/${encodeURIComponent(nextPhoto.name)}`;
             const oldImgs = Array.from(slot.tile.querySelectorAll("img.fg"));
             const nextImg = document.createElement("img");
-            nextImg.className = `fg kenburns-${(slideCounter + slot.idx + 1) % 4}`;
+            nextImg.className = "fg";
             nextImg.style.position = "absolute";
             nextImg.style.inset = "0";
             nextImg.style.opacity = "0";

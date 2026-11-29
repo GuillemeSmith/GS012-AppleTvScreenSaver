@@ -104,9 +104,10 @@
     $("atv-tv-url").textContent = status.tv_url;
   }
 
-  async function loadMedia() {
+  async function loadMedia(forceRefresh = false) {
     try {
-      const data = await apiJson("/api/media");
+      const url = forceRefresh ? "/api/media?refresh=1" : "/api/media";
+      const data = await apiJson(url);
       state.items = data.items || [];
       renderGallery();
     } catch (err) {
@@ -370,7 +371,8 @@
         $("gd-client-secret").value = "";
         $("gd-client-secret").placeholder = gd.has_client_secret ? "•••••••• (déjà enregistré)" : "GOCSPX-...";
         $("gd-folder-name").value = gd.folder_name || "AppleTV-Souvenirs";
-        updateGdriveStatusBadge(!!gd.connected);
+        $("gd-full-access").checked = gd.scope_mode ? gd.scope_mode === "full" : true;
+        updateGdriveStatusBadge(!!gd.connected, gd.scope_mode);
 
         $("gd-device-box").classList.add("hidden");
         $("gd-code-box").classList.add("hidden");
@@ -390,11 +392,14 @@
     });
   }
 
-  function updateGdriveStatusBadge(connected) {
+  function updateGdriveStatusBadge(connected, scopeMode) {
     const badge = $("gdrive-status-badge");
     const disBtn = $("gdrive-disconnect-btn");
     if (connected) {
-      badge.textContent = "✓ Connecté à Google Drive";
+      badge.textContent =
+        scopeMode === "full"
+          ? "✓ Connecté (App + Google Drive direct)"
+          : "✓ Connecté (Ajouts via cette page uniquement — cochez l'option ci-dessous et reconnectez pour lire aussi Drive direct)";
       badge.classList.add("ok");
       disBtn.classList.remove("hidden");
     } else {
@@ -453,7 +458,7 @@
     $("appletv-btn").addEventListener("click", () => openModal("appletv-modal"));
     $("settings-btn").addEventListener("click", openSettingsModal);
     $("banner-settings-btn").addEventListener("click", openSettingsModal);
-    $("refresh-btn").addEventListener("click", loadMedia);
+    $("refresh-btn").addEventListener("click", () => loadMedia(true));
 
     $("copy-lan-btn").addEventListener("click", () => copyText($("lan-url-text").textContent, $("copy-lan-btn")));
     document.querySelectorAll(".copy-target").forEach((btn) => {
@@ -561,6 +566,7 @@
             client_id: $("gd-client-id").value.trim(),
             client_secret: $("gd-client-secret").value.trim(),
             folder_name: $("gd-folder-name").value.trim() || "AppleTV-Souvenirs",
+            full_access: $("gd-full-access").checked,
           }),
         });
 
@@ -578,7 +584,7 @@
               if (p.status === "connected") {
                 stopDevicePoll();
                 $("gd-device-box").classList.add("hidden");
-                updateGdriveStatusBadge(true);
+                updateGdriveStatusBadge(true, p.scope_mode);
                 await loadStatus();
                 await loadMedia();
               } else if (p.status !== "pending") {
@@ -607,14 +613,14 @@
       const errEl = $("gdrive-error");
       errEl.classList.add("hidden");
       try {
-        await apiJson("/api/gdrive/exchange-code", {
+        const res = await apiJson("/api/gdrive/exchange-code", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ code: $("gd-auth-code-input").value.trim() }),
         });
         $("gd-code-box").classList.add("hidden");
         $("gd-auth-code-input").value = "";
-        updateGdriveStatusBadge(true);
+        updateGdriveStatusBadge(true, res.scope_mode);
         await loadStatus();
         await loadMedia();
       } catch (err) {

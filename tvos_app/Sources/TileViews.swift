@@ -1,15 +1,24 @@
 import AVFoundation
+import CryptoKit
 import ImageIO
 import SwiftUI
 import UIKit
 
 final class ImageMemoryCache {
     static let shared = ImageMemoryCache()
+
     private let cache: NSCache<NSString, UIImage> = {
         let c = NSCache<NSString, UIImage>()
         c.countLimit = 60
         return c
     }()
+    private let diskDir: URL
+    private let maxDiskBytes: Int64 = 400 * 1024 * 1024
+
+    init() {
+        let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+        self.diskDir = base.appendingPathComponent("SouvenirsPhotos", isDirectory: true)
+    }
 
     func get(_ key: String) -> UIImage? {
         cache.object(forKey: key as NSString)
@@ -19,26 +28,75 @@ final class ImageMemoryCache {
         cache.setObject(image, forKey: key as NSString)
     }
 
+    private func diskFileURL(for cacheKey: String) -> URL {
+        let digest = SHA256.hash(data: Data(cacheKey.utf8))
+        let hex = digest.map { String(format: "%02x", $0) }.joined()
+        return diskDir.appendingPathComponent("\(hex).jpg", isDirectory: false)
+    }
+
     @discardableResult
-    func prefetch(url: URL?, cacheKey: String) async -> UIImage? {
+    func prefetch(
+        url: URL?,
+        cacheKey: String,
+        directDriveFileId: String? = nil,
+        directDriveToken: String? = nil
+    ) async -> UIImage? {
         if let existing = get(cacheKey) {
             return existing
         }
-        guard let url else { return nil }
-        do {
-            let (data, resp) = try await URLSession.shared.data(from: url)
-            if let http = resp as? HTTPURLResponse, http.statusCode != 200 {
-                return nil
-            }
-            let decoded: UIImage? = await Task.detached(priority: .userInitiated) {
-                Self.decodeDownsampled(data: data, maxPixelSize: 2160)
+
+        let localDiskURL = diskFileURL(for: cacheKey)
+        if FileManager.default.fileExists(atPath: localDiskURL.path) {
+            let diskImg: UIImage? = await Task.detached(priority: .userInitiated) {
+                guard let data = try? Data(contentsOf: localDiskURL) else { return nil }
+                return Self.decodeDownsampled(data: data, maxPixelSize: 2160)
             }.value
-            guard let prepared = decoded else { return nil }
-            set(prepared, for: cacheKey)
-            return prepared
-        } catch {
-            return nil
+            if let diskImg {
+                try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: localDiskURL.path)
+                set(diskImg, for: cacheKey)
+                return diskImg
+            }
         }
+
+        var rawData: Data?
+        if let fileId = directDriveFileId,
+           let token = directDriveToken,
+           !cacheKey.hasPrefix("thumb:"),
+           let directReq = DirectDriveSession.directDriveMediaRequest(fileId: fileId, token: token, timeout: 30) {
+            if let (data, resp) = try? await DirectDriveSession.shared.session.data(for: directReq),
+               let http = resp as? HTTPURLResponse,
+               http.statusCode == 200,
+               !data.isEmpty {
+                rawData = data
+            }
+        }
+
+        if rawData == nil, let url {
+            if let (data, resp) = try? await URLSession.shared.data(from: url),
+               let http = resp as? HTTPURLResponse,
+               http.statusCode == 200,
+               !data.isEmpty {
+                rawData = data
+            }
+        }
+
+        guard let data = rawData else { return nil }
+        let dirURL = diskDir
+        let maxBytes = maxDiskBytes
+        let decoded: UIImage? = await Task.detached(priority: .userInitiated) {
+            guard let img = Self.decodeDownsampled(data: data, maxPixelSize: 2160) else { return nil }
+            if let jpegData = img.jpegData(compressionQuality: 0.88) {
+                let fm = FileManager.default
+                try? fm.createDirectory(at: dirURL, withIntermediateDirectories: true)
+                try? jpegData.write(to: localDiskURL, options: .atomic)
+                Self.enforceDiskQuota(dir: dirURL, maxBytes: maxBytes)
+            }
+            return img
+        }.value
+
+        guard let prepared = decoded else { return nil }
+        set(prepared, for: cacheKey)
+        return prepared
     }
 
     nonisolated private static func decodeDownsampled(data: Data, maxPixelSize: Int) -> UIImage? {
@@ -56,88 +114,101 @@ final class ImageMemoryCache {
         }
         return UIImage(data: data)
     }
+
+    nonisolated private static func enforceDiskQuota(dir: URL, maxBytes: Int64) {
+        let fm = FileManager.default
+        guard let urls = try? fm.contentsOfDirectory(
+            at: dir,
+            includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return
+        }
+        var entries: [(url: URL, size: Int64, mod: Date)] = []
+        var total: Int64 = 0
+        for u in urls {
+            guard let vals = try? u.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey]),
+                  let sz = vals.fileSize else { continue }
+            let byteSz = Int64(sz)
+            total += byteSz
+            entries.append((u, byteSz, vals.contentModificationDate ?? .distantPast))
+        }
+        guard total > maxBytes else { return }
+        entries.sort { $0.mod < $1.mod }
+        for e in entries {
+            guard total > maxBytes else { break }
+            if (try? fm.removeItem(at: e.url)) != nil {
+                total -= e.size
+            }
+        }
+    }
+}
+
+private struct PhotoLayerEntry: Identifiable {
+    let id = UUID()
+    let itemId: String
+    let image: UIImage
+    var opacity: Double
 }
 
 struct PhotoTileView: View {
     let item: MediaItem
     let url: URL?
+    let directDriveToken: String?
     let isHero: Bool
-    let kenBurnsSeed: Int
-    let slideDurationSec: Int
-    let isPaused: Bool
     let isOutgoing: Bool
     let onOrientationDetected: (CGSize) -> Void
 
-    @State private var displayedImage: UIImage?
-    @State private var previousImage: UIImage?
-    @State private var crossfadeOpacity: Double = 1.0
-    @State private var animateKB = false
-    @State private var clearPrevTask: Task<Void, Never>?
+    @State private var layers: [PhotoLayerEntry]
+    @State private var trimTask: Task<Void, Never>?
 
     init(
         item: MediaItem,
         url: URL?,
+        directDriveToken: String?,
         isHero: Bool,
-        kenBurnsSeed: Int,
-        slideDurationSec: Int,
-        isPaused: Bool,
         isOutgoing: Bool,
         onOrientationDetected: @escaping (CGSize) -> Void
     ) {
         self.item = item
         self.url = url
+        self.directDriveToken = directDriveToken
         self.isHero = isHero
-        self.kenBurnsSeed = kenBurnsSeed
-        self.slideDurationSec = slideDurationSec
-        self.isPaused = isPaused
         self.isOutgoing = isOutgoing
         self.onOrientationDetected = onOrientationDetected
-        _displayedImage = State(initialValue: ImageMemoryCache.shared.get(item.id))
-    }
-
-    private var kenBurnsDuration: Double {
-        Double(max(6, slideDurationSec)) + 3.0
+        if let cached = ImageMemoryCache.shared.get(item.id) {
+            _layers = State(initialValue: [PhotoLayerEntry(itemId: item.id, image: cached, opacity: 1.0)])
+        } else {
+            _layers = State(initialValue: [])
+        }
     }
 
     var body: some View {
         GeometryReader { geo in
             ZStack {
                 Color(red: 0.05, green: 0.08, blue: 0.14)
-
-                if let prev = previousImage {
-                    renderedImage(prev, size: geo.size, animated: false)
-                }
-
-                if let image = displayedImage {
-                    renderedImage(image, size: geo.size, animated: true)
-                        .opacity(crossfadeOpacity)
+                ForEach(layers) { layer in
+                    renderedImage(layer.image, size: geo.size)
+                        .opacity(layer.opacity)
                 }
             }
         }
         .onAppear {
-            if let existing = displayedImage {
-                onOrientationDetected(existing.size)
-                triggerKenBurns()
+            if let top = layers.last {
+                onOrientationDetected(top.image.size)
             }
         }
         .task(id: item.id) {
             await loadOrCrossfadeToCurrentItem()
         }
         .onDisappear {
-            clearPrevTask?.cancel()
-            clearPrevTask = nil
-        }
-        .onChange(of: isPaused) { paused in
-            if !paused && displayedImage != nil && !animateKB {
-                withAnimation(.linear(duration: kenBurnsDuration)) {
-                    animateKB = true
-                }
-            }
+            trimTask?.cancel()
+            trimTask = nil
         }
     }
 
     @ViewBuilder
-    private func renderedImage(_ image: UIImage, size: CGSize, animated: Bool) -> some View {
+    private func renderedImage(_ image: UIImage, size: CGSize) -> some View {
         let isPortrait = image.size.height > image.size.width * 1.05
         ZStack {
             if isHero && isPortrait {
@@ -155,63 +226,68 @@ struct PhotoTileView: View {
                 .resizable()
                 .modifier(TileAspectModifier(fill: !isHero))
                 .frame(width: size.width, height: size.height)
-                .scaleEffect(animated && animateKB ? 1.08 : 1.0)
-                .offset(
-                    x: animated && animateKB ? (kenBurnsSeed % 2 == 0 ? -10 : 10) : 0,
-                    y: animated && animateKB ? -8 : 0
-                )
                 .clipped()
         }
     }
 
     private func loadOrCrossfadeToCurrentItem() async {
         let targetId = item.id
+        if let currentTop = layers.last, currentTop.itemId == targetId {
+            await MainActor.run {
+                onOrientationDetected(currentTop.image.size)
+            }
+            return
+        }
+
         let newImage: UIImage?
         if let cached = ImageMemoryCache.shared.get(targetId) {
             newImage = cached
         } else {
-            newImage = await ImageMemoryCache.shared.prefetch(url: url, cacheKey: targetId)
+            newImage = await ImageMemoryCache.shared.prefetch(
+                url: url,
+                cacheKey: targetId,
+                directDriveFileId: directDriveToken != nil ? targetId : nil,
+                directDriveToken: directDriveToken
+            )
         }
         guard !Task.isCancelled, let loaded = newImage else { return }
 
         await MainActor.run {
             onOrientationDetected(loaded.size)
         }
-        if let old = displayedImage, old !== loaded {
-            await MainActor.run {
-                clearPrevTask?.cancel()
-                previousImage = old
-                crossfadeOpacity = 0.0
-                animateKB = false
-                displayedImage = loaded
-            }
-            try? await Task.sleep(nanoseconds: 25_000_000)
-            guard !Task.isCancelled else { return }
-            await MainActor.run {
-                withAnimation(.easeInOut(duration: 0.75)) {
-                    crossfadeOpacity = 1.0
-                }
-                triggerKenBurns()
-                clearPrevTask = Task { @MainActor in
-                    try? await Task.sleep(nanoseconds: 820_000_000)
-                    guard !Task.isCancelled else { return }
-                    previousImage = nil
-                }
-            }
-        } else {
-            await MainActor.run {
-                displayedImage = loaded
-                crossfadeOpacity = 1.0
-                triggerKenBurns()
-            }
-        }
-    }
 
-    private func triggerKenBurns() {
-        guard !isPaused, !isOutgoing, !animateKB else { return }
-        DispatchQueue.main.async {
-            withAnimation(.linear(duration: kenBurnsDuration)) {
-                animateKB = true
+        if layers.isEmpty {
+            await MainActor.run {
+                layers = [PhotoLayerEntry(itemId: targetId, image: loaded, opacity: 1.0)]
+            }
+            return
+        }
+
+        let incoming = PhotoLayerEntry(itemId: targetId, image: loaded, opacity: 0.0)
+        let incomingId = incoming.id
+        await MainActor.run {
+            trimTask?.cancel()
+            if layers.count > 2 {
+                layers = Array(layers.suffix(2))
+            }
+            layers.append(incoming)
+        }
+
+        try? await Task.sleep(nanoseconds: 25_000_000)
+        guard !Task.isCancelled else { return }
+
+        await MainActor.run {
+            withAnimation(.easeInOut(duration: 0.85)) {
+                if let idx = layers.firstIndex(where: { $0.id == incomingId }) {
+                    layers[idx].opacity = 1.0
+                }
+            }
+            trimTask = Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 900_000_000)
+                guard !Task.isCancelled else { return }
+                if let last = layers.last, last.id == incomingId {
+                    layers = [last]
+                }
             }
         }
     }

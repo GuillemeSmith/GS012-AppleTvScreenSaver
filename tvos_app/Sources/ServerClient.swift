@@ -18,6 +18,12 @@ final class ServerClient: ObservableObject {
     @Published var errorMessage: String?
     @Published var isPaused = false
     @Published var localMuteOverride: Bool?
+    @Published var storageMode: String = "local"
+    @Published private(set) var directDriveToken: String?
+
+    var activeDirectDriveToken: String? {
+        storageMode == "gdrive" ? directDriveToken : nil
+    }
 
     var activeSlide: SlideDescriptor? {
         activeDeckIsA ? deckA : deckB
@@ -151,7 +157,13 @@ final class ServerClient: ObservableObject {
         topDeckOpacity = 1.0
         clearSlideTimers()
         Task {
-            await syncFromServer(forceInitialAdvance: true)
+            await syncFromServer(forceInitialAdvance: true, forceRefresh: true)
+        }
+    }
+
+    func refreshLibraryNow() {
+        Task {
+            await syncFromServer(forceInitialAdvance: false, forceRefresh: true)
         }
     }
 
@@ -177,13 +189,16 @@ final class ServerClient: ObservableObject {
         localMuteOverride = !effectiveMuted
     }
 
-    func cyclePhotoSpeed() {
-        let presets = [0, 2, 3, 4, 5, 6, 8, 10, 15]
-        if let idx = presets.firstIndex(of: localPhotoDurationOverride) {
-            localPhotoDurationOverride = presets[(idx + 1) % presets.count]
-        } else {
-            localPhotoDurationOverride = 2
+    func adjustPhotoDuration(delta: Int) {
+        let nextVal = max(2, min(60, effectivePhotoDurationSec + delta))
+        localPhotoDurationOverride = nextVal
+        if !isPaused, let current = activeSlide {
+            schedulePhotoTickTimer(for: current)
         }
+    }
+
+    func resetPhotoDurationToServer() {
+        localPhotoDurationOverride = 0
         if !isPaused, let current = activeSlide {
             schedulePhotoTickTimer(for: current)
         }
@@ -200,7 +215,7 @@ final class ServerClient: ObservableObject {
             if let http = resp as? HTTPURLResponse, http.statusCode == 200 {
                 needsPinAuth = false
                 errorMessage = nil
-                await syncFromServer(forceInitialAdvance: true)
+                await syncFromServer(forceInitialAdvance: true, forceRefresh: true)
                 return true
             }
             errorMessage = "Code PIN incorrect."
@@ -210,12 +225,13 @@ final class ServerClient: ObservableObject {
         return false
     }
 
-    func syncFromServer(forceInitialAdvance: Bool) async {
+    func syncFromServer(forceInitialAdvance: Bool, forceRefresh: Bool = false) async {
         if items.isEmpty { isLoading = true }
         defer { isLoading = false }
 
+        let mediaEndpoint = forceRefresh ? "\(normalizedBaseURL)/api/media?refresh=1" : "\(normalizedBaseURL)/api/media"
         guard let statusURL = URL(string: "\(normalizedBaseURL)/api/status"),
-              let mediaURL = URL(string: "\(normalizedBaseURL)/api/media") else {
+              let mediaURL = URL(string: mediaEndpoint) else {
             errorMessage = "Adresse serveur invalide : \(serverURL)"
             return
         }
@@ -224,7 +240,7 @@ final class ServerClient: ObservableObject {
             var stReq = URLRequest(url: statusURL)
             stReq.timeoutInterval = 8
             var mediaReq = URLRequest(url: mediaURL)
-            mediaReq.timeoutInterval = 12
+            mediaReq.timeoutInterval = 15
 
             async let stPair = URLSession.shared.data(for: stReq)
             async let mediaPair = URLSession.shared.data(for: mediaReq)
@@ -232,13 +248,16 @@ final class ServerClient: ObservableObject {
             let (mData, mResp) = try await mediaPair
 
             if let httpSt = stResp as? HTTPURLResponse, httpSt.statusCode == 200 {
-                if let decoded = try? JSONDecoder().decode(StatusResponse.self, from: stData),
-                   let ss = decoded.slideshow {
-                    let prevDur = settings.photo_duration_sec
-                    settings = ss
-                    if localPhotoDurationOverride == 0 && prevDur != ss.photo_duration_sec,
-                       !isPaused, let current = activeSlide {
-                        schedulePhotoTickTimer(for: current)
+                if let decoded = try? JSONDecoder().decode(StatusResponse.self, from: stData) {
+                    storageMode = decoded.storage_mode ?? "local"
+                    directDriveToken = decoded.gdrive_direct_token
+                    if let ss = decoded.slideshow {
+                        let prevDur = settings.photo_duration_sec
+                        settings = ss
+                        if localPhotoDurationOverride == 0 && prevDur != ss.photo_duration_sec,
+                           !isPaused, let current = activeSlide {
+                            schedulePhotoTickTimer(for: current)
+                        }
                     }
                 }
             }
@@ -269,13 +288,16 @@ final class ServerClient: ObservableObject {
 
             let changed = newItems.count != items.count || zip(newItems, items).contains { $0.id != $1.id }
             if changed {
-                let hadSlide = activeSlide != nil
+                let current = activeSlide
                 items = newItems
                 buildOrder()
-                slideHistory.removeAll()
-                historyIdx = -1
                 preloadedNextSlide = nil
-                if forceInitialAdvance || !hadSlide {
+                if let current, !forceInitialAdvance {
+                    slideHistory = [current]
+                    historyIdx = 0
+                } else {
+                    slideHistory.removeAll()
+                    historyIdx = -1
                     showStep(1)
                 }
             } else if forceInitialAdvance && activeSlide == nil && !items.isEmpty {
@@ -411,6 +433,7 @@ final class ServerClient: ObservableObject {
     }
 
     private func preloadSlideAssets(_ slide: SlideDescriptor) async {
+        let token = activeDirectDriveToken
         await withTaskGroup(of: (String, CGSize?).self) { group in
             for item in slide.tiles {
                 if item.isVideo {
@@ -426,13 +449,22 @@ final class ServerClient: ObservableObject {
                        VideoDiskCache.shared.cachedFileURL(itemId: item.id, fileName: item.name, expectedSize: item.size) == nil,
                        let videoURL = mediaURL(for: item) {
                         Task.detached(priority: .utility) {
-                            _ = await VideoDiskCache.shared.prefetch(item: item, remoteURL: videoURL)
+                            _ = await VideoDiskCache.shared.prefetch(
+                                item: item,
+                                remoteURL: videoURL,
+                                directDriveToken: token
+                            )
                         }
                     }
                 } else {
                     let url = mediaURL(for: item)
                     group.addTask {
-                        let img = await ImageMemoryCache.shared.prefetch(url: url, cacheKey: item.id)
+                        let img = await ImageMemoryCache.shared.prefetch(
+                            url: url,
+                            cacheKey: item.id,
+                            directDriveFileId: token != nil ? item.id : nil,
+                            directDriveToken: token
+                        )
                         return (item.id, img?.size)
                     }
                 }
@@ -465,7 +497,12 @@ final class ServerClient: ObservableObject {
                     guard !Task.isCancelled else { return }
                 }
                 guard let remoteURL = self.mediaURL(for: video) else { continue }
-                _ = await VideoDiskCache.shared.prefetch(item: video, remoteURL: remoteURL)
+                let token = self.activeDirectDriveToken
+                _ = await VideoDiskCache.shared.prefetch(
+                    item: video,
+                    remoteURL: remoteURL,
+                    directDriveToken: token
+                )
             }
         }
     }
@@ -532,24 +569,41 @@ final class ServerClient: ObservableObject {
         let allPhotos = items.filter { !$0.isVideo }
         guard allPhotos.count > 1 else { return }
 
-        var excludedIds = Set(curr.tiles.map { $0.id })
+        var onScreenIds = Set(curr.tiles.map { $0.id })
+        var avoidIds = onScreenIds
         var replacements: [(Int, MediaItem)] = []
 
         for slotIdx in photoIndices {
             let currentItem = curr.tiles[slotIdx]
             let desiredOrient = orientation(for: currentItem)
-            if let nextPhoto = nextReplacementPhoto(prefer: desiredOrient, excluding: excludedIds, totalPhotos: allPhotos.count) {
-                excludedIds.insert(nextPhoto.id)
+            onScreenIds.remove(currentItem.id)
+            if let nextPhoto = nextReplacementPhoto(
+                prefer: desiredOrient,
+                strictlyExcluding: onScreenIds,
+                preferExcluding: avoidIds,
+                totalPhotos: allPhotos.count,
+                photoSlotCount: photoIndices.count
+            ) {
+                onScreenIds.insert(nextPhoto.id)
+                avoidIds.insert(nextPhoto.id)
                 replacements.append((slotIdx, nextPhoto))
+            } else {
+                onScreenIds.insert(currentItem.id)
             }
         }
         guard !replacements.isEmpty else { return }
 
+        let token = activeDirectDriveToken
         await withTaskGroup(of: (String, CGSize?).self) { group in
             for (_, replacement) in replacements {
                 let url = mediaURL(for: replacement)
                 group.addTask {
-                    let img = await ImageMemoryCache.shared.prefetch(url: url, cacheKey: replacement.id)
+                    let img = await ImageMemoryCache.shared.prefetch(
+                        url: url,
+                        cacheKey: replacement.id,
+                        directDriveFileId: token != nil ? replacement.id : nil,
+                        directDriveToken: token
+                    )
                     return (replacement.id, img?.size)
                 }
             }
@@ -578,11 +632,14 @@ final class ServerClient: ObservableObject {
 
     private func nextReplacementPhoto(
         prefer desired: MediaOrientation,
-        excluding: Set<String>,
-        totalPhotos: Int
+        strictlyExcluding onScreenIds: Set<String>,
+        preferExcluding avoidIds: Set<String>,
+        totalPhotos: Int,
+        photoSlotCount: Int
     ) -> MediaItem? {
         if photoOrder.isEmpty { buildPhotoOrder() }
-        var fallback: MediaItem?
+        var freshFallback: MediaItem?
+        var anyNonDuplicate: MediaItem?
         let maxScan = max(1, photoOrder.count * 2)
         for _ in 0..<maxScan {
             if photoQueueCursor >= photoOrder.count { buildPhotoOrder() }
@@ -592,17 +649,21 @@ final class ServerClient: ObservableObject {
             guard idx < items.count else { continue }
             let candidate = items[idx]
             if candidate.isVideo { continue }
-            if totalPhotos > excluding.count && excluding.contains(candidate.id) {
+            if totalPhotos >= photoSlotCount && onScreenIds.contains(candidate.id) {
                 continue
             }
-            if desired == .unknown || orientation(for: candidate) == desired {
-                return candidate
-            }
-            if fallback == nil {
-                fallback = candidate
+            if !avoidIds.contains(candidate.id) {
+                if desired == .unknown || orientation(for: candidate) == desired {
+                    return candidate
+                }
+                if freshFallback == nil {
+                    freshFallback = candidate
+                }
+            } else if anyNonDuplicate == nil {
+                anyNonDuplicate = candidate
             }
         }
-        return fallback
+        return freshFallback ?? anyNonDuplicate
     }
 
     private func buildOrder() {

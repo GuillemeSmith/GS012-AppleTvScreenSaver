@@ -1,6 +1,42 @@
 import CryptoKit
 import Foundation
 
+final class DirectDriveSession: NSObject, URLSessionTaskDelegate {
+    static let shared = DirectDriveSession()
+
+    lazy var session: URLSession = {
+        let config = URLSessionConfiguration.default
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        return URLSession(configuration: config, delegate: self, delegateQueue: nil)
+    }()
+
+    static func directDriveMediaRequest(fileId: String, token: String, timeout: TimeInterval = 60) -> URLRequest? {
+        guard !fileId.isEmpty, !token.isEmpty else { return nil }
+        let encodedId = fileId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? fileId
+        guard let url = URL(string: "https://www.googleapis.com/drive/v3/files/\(encodedId)?alt=media") else {
+            return nil
+        }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = timeout
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        return req
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping (URLRequest?) -> Void
+    ) {
+        var mutable = request
+        if let host = request.url?.host?.lowercased(), !host.hasSuffix("googleapis.com") {
+            mutable.setValue(nil, forHTTPHeaderField: "Authorization")
+        }
+        completionHandler(mutable)
+    }
+}
+
 actor VideoDiskCache {
     static let shared = VideoDiskCache()
 
@@ -37,7 +73,7 @@ actor VideoDiskCache {
         return url
     }
 
-    func prefetch(item: MediaItem, remoteURL: URL) async -> URL? {
+    func prefetch(item: MediaItem, remoteURL: URL, directDriveToken: String? = nil) async -> URL? {
         if let existingURL = cachedFileURL(itemId: item.id, fileName: item.name, expectedSize: item.size) {
             try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: existingURL.path)
             return existingURL
@@ -54,14 +90,30 @@ actor VideoDiskCache {
             let fm = FileManager.default
             do {
                 try fm.createDirectory(at: dirURL, withIntermediateDirectories: true)
-                var req = URLRequest(url: remoteURL)
-                req.timeoutInterval = 120
-                let (tempURL, resp) = try await URLSession.shared.download(for: req)
+
+                var downloadedTempURL: URL?
+                if let token = directDriveToken,
+                   let directReq = DirectDriveSession.directDriveMediaRequest(fileId: item.id, token: token, timeout: 120),
+                   let (tmp, resp) = try? await DirectDriveSession.shared.session.download(for: directReq),
+                   let http = resp as? HTTPURLResponse,
+                   http.statusCode == 200 {
+                    downloadedTempURL = tmp
+                }
+
+                if downloadedTempURL == nil {
+                    var req = URLRequest(url: remoteURL)
+                    req.timeoutInterval = 120
+                    let (tmp, resp) = try await URLSession.shared.download(for: req)
+                    if let http = resp as? HTTPURLResponse, http.statusCode == 200 {
+                        downloadedTempURL = tmp
+                    } else {
+                        try? fm.removeItem(at: tmp)
+                    }
+                }
+
+                guard let tempURL = downloadedTempURL else { return nil }
                 defer { try? fm.removeItem(at: tempURL) }
 
-                guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else {
-                    return nil
-                }
                 guard let attrs = try? fm.attributesOfItem(atPath: tempURL.path),
                       let downloadedSize = (attrs[.size] as? NSNumber)?.int64Value,
                       downloadedSize > 0 else {

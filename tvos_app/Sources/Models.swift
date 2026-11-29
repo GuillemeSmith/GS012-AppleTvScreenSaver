@@ -51,6 +51,7 @@ struct StatusResponse: Codable {
     let storage_mode: String?
     let authenticated: Bool?
     let require_pin_for_read: Bool?
+    let gdrive_direct_token: String?
     let slideshow: SlideshowSettings?
 }
 

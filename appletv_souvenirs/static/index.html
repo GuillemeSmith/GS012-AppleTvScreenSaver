@@ -209,11 +209,15 @@
                 <li>Ouvrez <a href="https://console.cloud.google.com/" target="_blank" rel="noopener">Google Cloud Console</a> et créez un projet gratuit.</li>
                 <li>Dans <em>API et services → Bibliothèque</em>, activez <strong>Google Drive API</strong>.</li>
                 <li>Dans <em>Écran de consentement OAuth</em>, choisissez <strong>Externe</strong>, ajoutez votre email en <em>Utilisateur test</em>.</li>
-                <li>Dans <em>Identifiants → Créer → ID client OAuth</em>, choisissez <strong>Téléviseurs et appareils à saisie limitée</strong> (ou <em>Application de bureau</em>).</li>
+                <li>Dans <em>Identifiants → Créer → ID client OAuth</em>, choisissez <strong>Application de bureau</strong> *(recommandé : permet d'ajouter vos photos/vidéos aussi directement dans Google Drive !)*.</li>
                 <li>Copiez le <strong>Client ID</strong> et le <strong>Client Secret</strong> ci-dessous puis cliquez sur <strong>Connecter Google Drive</strong>.</li>
               </ol>
-              <p class="hint">Sécurité : le serveur utilise uniquement la permission restreinte <code>drive.file</code> (il ne peut lire que son propre dossier <code>AppleTV-Souvenirs</code>).</p>
+              <p class="hint">En mode <em>Application de bureau</em>, vous pouvez déposer vos photos/vidéos indifféremment depuis cette page web ou directement dans votre dossier <code>AppleTV-Souvenirs</code> sur Google Drive.</p>
             </details>
+            <label class="checkbox-row" style="margin-bottom:10px">
+              <input id="gd-full-access" type="checkbox" checked>
+              <span>Lire aussi les photos/vidéos ajoutées directement dans Google Drive (requiert <strong>Application de bureau</strong>)</span>
+            </label>
             <div class="grid-2">
               <label class="field">
                 <span>Client ID Google</span>
@@ -239,6 +243,7 @@
             <div id="gd-code-box" class="auth-flow-box hidden">
               <p>1. Ouvrez le lien d'autorisation Google ci-dessous et validez l'accès :</p>
               <p><a id="gd-auth-link" class="btn btn-small btn-primary" href="#" target="_blank" rel="noopener">Ouvrir la page Google</a></p>
+              <p class="hint">Après validation, votre navigateur affichera une adresse commençant par <code>http://localhost:...</code> (même si la page indique « Site inaccessible », c'est normal !). Copiez toute l'URL de la barre d'adresse et collez-la ici :</p>
               <label class="field">
                 <span>2. Collez ici l'URL de redirection complète (ou le code) :</span>
                 <input id="gd-auth-code-input" type="text" placeholder="http://localhost:8090/api/gdrive/callback?code=...">

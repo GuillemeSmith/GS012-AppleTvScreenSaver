@@ -3,10 +3,13 @@ import UIKit
 
 private enum SettingsFocus: Hashable {
     case serverField
+    case photoMinus
+    case photoPlus
+    case photoReset
     case layout
-    case photoSpeed
     case mute
     case pause
+    case refreshDrive
     case save
     case next
     case close
@@ -225,29 +228,50 @@ struct SlideshowView: View {
         .padding(40)
     }
 
-    private var photoSpeedLabel: String {
-        if client.localPhotoDurationOverride == 0 {
-            return "Photos : \(max(2, client.settings.photo_duration_sec))s (Serveur)"
-        }
-        return "Photos : \(client.localPhotoDurationOverride)s"
-    }
-
     private var settingsOverlay: some View {
         ZStack {
             Color.black.opacity(0.76)
                 .ignoresSafeArea()
 
-            VStack(spacing: 26) {
+            VStack(spacing: 22) {
                 Text("Apple TV Souvenirs — Réglages")
                     .font(.title2.bold())
 
-                VStack(alignment: .leading, spacing: 10) {
+                VStack(alignment: .leading, spacing: 8) {
                     Text("Adresse du serveur Home Assistant")
                         .font(.headline)
                         .foregroundColor(.secondary)
                     TextField("http://homeassistant.local:8090", text: $serverInput)
-                        .frame(width: 720)
+                        .frame(width: 760)
                         .focused($focusedSetting, equals: .serverField)
+                }
+
+                VStack(spacing: 8) {
+                    Text("Temps d'affichage des photos (les vidéos jouent toujours jusqu'à la fin)")
+                        .font(.subheadline)
+                        .foregroundColor(.secondary)
+                    HStack(spacing: 18) {
+                        Button("− 1s") {
+                            client.adjustPhotoDuration(delta: -1)
+                        }
+                        .focused($focusedSetting, equals: .photoMinus)
+
+                        Text("\(client.effectivePhotoDurationSec) s par photo")
+                            .font(.title3.bold())
+                            .frame(minWidth: 190)
+
+                        Button("+ 1s") {
+                            client.adjustPhotoDuration(delta: 1)
+                        }
+                        .focused($focusedSetting, equals: .photoPlus)
+
+                        if client.localPhotoDurationOverride > 0 {
+                            Button("Auto (\(max(2, client.settings.photo_duration_sec))s)") {
+                                client.resetPhotoDurationToServer()
+                            }
+                            .focused($focusedSetting, equals: .photoReset)
+                        }
+                    }
                 }
 
                 HStack(spacing: 16) {
@@ -255,11 +279,6 @@ struct SlideshowView: View {
                         client.toggleLayoutMode()
                     }
                     .focused($focusedSetting, equals: .layout)
-
-                    Button(photoSpeedLabel) {
-                        client.cyclePhotoSpeed()
-                    }
-                    .focused($focusedSetting, equals: .photoSpeed)
 
                     Button(client.effectiveMuted ? "Son : Muet" : "Son : Activé") {
                         client.toggleMute()
@@ -270,6 +289,12 @@ struct SlideshowView: View {
                         client.togglePause()
                     }
                     .focused($focusedSetting, equals: .pause)
+
+                    Button("↻ Actualiser Drive") {
+                        client.refreshLibraryNow()
+                        showOverlay = false
+                    }
+                    .focused($focusedSetting, equals: .refreshDrive)
                 }
 
                 HStack(spacing: 18) {
@@ -296,7 +321,7 @@ struct SlideshowView: View {
                     .font(.footnote)
                     .foregroundColor(.secondary)
             }
-            .padding(44)
+            .padding(40)
             .background(Color(red: 0.09, green: 0.12, blue: 0.18), in: RoundedRectangle(cornerRadius: 24))
             .overlay(
                 RoundedRectangle(cornerRadius: 24)
@@ -456,10 +481,8 @@ private struct SlideCanvasView: View {
             PhotoTileView(
                 item: item,
                 url: url,
+                directDriveToken: client.activeDirectDriveToken,
                 isHero: isHero,
-                kenBurnsSeed: slide.variantSeed + index,
-                slideDurationSec: client.effectivePhotoDurationSec,
-                isPaused: client.isPaused,
                 isOutgoing: isOutgoing,
                 onOrientationDetected: { size in
                     client.updateOrientation(for: item.id, size: size)

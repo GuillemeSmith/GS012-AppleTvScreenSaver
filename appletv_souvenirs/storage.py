@@ -45,7 +45,9 @@ VIDEO_EXTENSIONS = {
 
 SUPPORTED_EXTENSIONS = IMAGE_EXTENSIONS | VIDEO_EXTENSIONS
 
-DRIVE_SCOPE = "https://www.googleapis.com/auth/drive.file"
+DRIVE_SCOPE_FULL = "https://www.googleapis.com/auth/drive"
+DRIVE_SCOPE_FILE = "https://www.googleapis.com/auth/drive.file"
+DRIVE_SCOPE = DRIVE_SCOPE_FULL
 
 
 def register_mime_types() -> None:
@@ -523,6 +525,7 @@ class GoogleDriveStorageBackend:
         client_secret: str,
         folder_name: str,
         redirect_uri: str,
+        full_access: bool = True,
     ) -> dict[str, Any]:
         client_id = client_id.strip()
         client_secret = client_secret.strip()
@@ -535,33 +538,39 @@ class GoogleDriveStorageBackend:
         gd["client_id"] = client_id
         gd["client_secret"] = client_secret
         gd["folder_name"] = folder_name
+        gd["full_access_requested"] = bool(full_access)
+        gd["last_redirect_uri"] = redirect_uri
         self._save_cfg(cfg)
 
-        status, resp = self._form_post(
-            "https://oauth2.googleapis.com/device/code",
-            {"client_id": client_id, "scope": DRIVE_SCOPE},
-        )
-        if status == 200 and resp.get("device_code"):
-            self._pending_device = {
-                "device_code": resp["device_code"],
-                "interval": int(resp.get("interval", 5)),
-                "expires_at": time.time() + int(resp.get("expires_in", 1800)),
-            }
-            return {
-                "mode": "device",
-                "verification_url": resp.get("verification_url", "https://www.google.com/device"),
-                "user_code": resp.get("user_code", ""),
-                "interval": int(resp.get("interval", 5)),
-                "expires_in": int(resp.get("expires_in", 1800)),
-            }
+        chosen_scope = DRIVE_SCOPE_FULL if full_access else DRIVE_SCOPE_FILE
+        detail = ""
 
-        # Fallback for Desktop / Web OAuth clients where device flow is disallowed
+        if not full_access:
+            status, resp = self._form_post(
+                "https://oauth2.googleapis.com/device/code",
+                {"client_id": client_id, "scope": chosen_scope},
+            )
+            if status == 200 and resp.get("device_code"):
+                self._pending_device = {
+                    "device_code": resp["device_code"],
+                    "interval": int(resp.get("interval", 5)),
+                    "expires_at": time.time() + int(resp.get("expires_in", 1800)),
+                }
+                return {
+                    "mode": "device",
+                    "verification_url": resp.get("verification_url", "https://www.google.com/device"),
+                    "user_code": resp.get("user_code", ""),
+                    "interval": int(resp.get("interval", 5)),
+                    "expires_in": int(resp.get("expires_in", 1800)),
+                }
+            detail = resp.get("error_description") or resp.get("error") or ""
+
         auth_params = urllib.parse.urlencode(
             {
                 "client_id": client_id,
                 "redirect_uri": redirect_uri,
                 "response_type": "code",
-                "scope": DRIVE_SCOPE,
+                "scope": chosen_scope,
                 "access_type": "offline",
                 "prompt": "consent",
             }
@@ -570,7 +579,7 @@ class GoogleDriveStorageBackend:
             "mode": "auth_code",
             "auth_url": f"https://accounts.google.com/o/oauth2/v2/auth?{auth_params}",
             "redirect_uri": redirect_uri,
-            "detail": resp.get("error_description") or resp.get("error") or "",
+            "detail": detail,
         }
 
     def poll_device_auth(self) -> dict[str, Any]:
@@ -605,22 +614,25 @@ class GoogleDriveStorageBackend:
 
     def exchange_auth_code(self, code_or_url: str, redirect_uri: str) -> dict[str, Any]:
         raw = (code_or_url or "").strip()
+        cfg = self._get_cfg()
+        gd = cfg.get("gdrive", {})
+        resolved_redirect = gd.get("last_redirect_uri") or redirect_uri
         if "code=" in raw:
             parsed = urllib.parse.urlsplit(raw)
             qs = urllib.parse.parse_qs(parsed.query)
             raw = (qs.get("code") or [""])[0]
+            if parsed.scheme and parsed.netloc:
+                resolved_redirect = f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
         if not raw:
             raise ValueError("Code d'autorisation Google manquant.")
 
-        cfg = self._get_cfg()
-        gd = cfg.get("gdrive", {})
         status, resp = self._form_post(
             "https://oauth2.googleapis.com/token",
             {
                 "code": raw,
                 "client_id": gd.get("client_id", ""),
                 "client_secret": gd.get("client_secret", ""),
-                "redirect_uri": redirect_uri,
+                "redirect_uri": resolved_redirect,
                 "grant_type": "authorization_code",
             },
         )
@@ -636,6 +648,11 @@ class GoogleDriveStorageBackend:
         if token_resp.get("refresh_token"):
             gd["refresh_token"] = token_resp["refresh_token"]
         gd["token_expiry"] = time.time() + int(token_resp.get("expires_in", 3600))
+        scope_str = str(token_resp.get("scope") or "")
+        if scope_str:
+            gd["scope_mode"] = "full" if (DRIVE_SCOPE_FULL in scope_str.split()) else "app_only"
+        else:
+            gd["scope_mode"] = "full" if gd.get("full_access_requested", True) else "app_only"
         self._save_cfg(cfg)
 
         folder_id = self.ensure_folder()
@@ -648,7 +665,16 @@ class GoogleDriveStorageBackend:
             "status": "connected",
             "folder_name": cfg["gdrive"].get("folder_name", "AppleTV-Souvenirs"),
             "folder_id": folder_id,
+            "scope_mode": cfg["gdrive"].get("scope_mode", "app_only"),
         }
+
+    def get_direct_access_token(self) -> str | None:
+        if not self.is_connected():
+            return None
+        try:
+            return self._get_access_token()
+        except Exception:
+            return None
 
     def disconnect(self) -> None:
         cfg = self._get_cfg()
@@ -746,7 +772,7 @@ class GoogleDriveStorageBackend:
 
     def list_items(self) -> list[dict[str, Any]]:
         with self._cache_lock:
-            if time.time() - self._items_cache_ts < 45 and self._items_cache_ts > 0:
+            if time.time() - self._items_cache_ts < 15 and self._items_cache_ts > 0:
                 return list(self._items_cache)
 
         cfg = self._get_cfg()
