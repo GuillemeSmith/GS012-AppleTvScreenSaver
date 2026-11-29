@@ -34,6 +34,7 @@ final class ServerClient: ObservableObject {
     private var transitionTask: Task<Void, Never>?
     private var fadeCleanupTask: Task<Void, Never>?
     private var preloadTask: Task<Void, Never>?
+    private var backgroundVideoWarmTask: Task<Void, Never>?
     private var minElapsed = false
     private var videoEnded = true
 
@@ -105,6 +106,8 @@ final class ServerClient: ObservableObject {
         fadeCleanupTask = nil
         preloadTask?.cancel()
         preloadTask = nil
+        backgroundVideoWarmTask?.cancel()
+        backgroundVideoWarmTask = nil
         clearSlideTimers()
     }
 
@@ -112,6 +115,8 @@ final class ServerClient: ObservableObject {
         transitionTask?.cancel()
         fadeCleanupTask?.cancel()
         preloadTask?.cancel()
+        backgroundVideoWarmTask?.cancel()
+        backgroundVideoWarmTask = nil
         slideHistory.removeAll()
         historyIdx = -1
         preloadedNextSlide = nil
@@ -231,6 +236,9 @@ final class ServerClient: ObservableObject {
                 }
             } else if forceInitialAdvance && currentSlide == nil && !items.isEmpty {
                 showStep(1)
+            }
+            if !items.isEmpty {
+                startBackgroundVideoWarmup()
             }
         } catch {
             errorMessage = "Impossible de joindre \(normalizedBaseURL) (\(error.localizedDescription))"
@@ -355,6 +363,16 @@ final class ServerClient: ObservableObject {
                         _ = await ImageMemoryCache.shared.prefetch(url: thumb, cacheKey: "thumb:\(item.id)")
                         return (item.id, nil)
                     }
+                    let isPlayingNow = currentSlide?.tiles.contains(where: { $0.id == item.id }) == true
+                    if !isPlayingNow,
+                       item.size > 0,
+                       item.size <= 120 * 1024 * 1024,
+                       VideoDiskCache.shared.cachedFileURL(itemId: item.id, fileName: item.name, expectedSize: item.size) == nil,
+                       let videoURL = mediaURL(for: item) {
+                        Task.detached(priority: .utility) {
+                            _ = await VideoDiskCache.shared.prefetch(item: item, remoteURL: videoURL)
+                        }
+                    }
                 } else {
                     let url = mediaURL(for: item)
                     group.addTask {
@@ -367,6 +385,31 @@ final class ServerClient: ObservableObject {
                 if let size {
                     updateOrientation(for: itemId, size: size)
                 }
+            }
+        }
+    }
+
+    private func startBackgroundVideoWarmup() {
+        backgroundVideoWarmTask?.cancel()
+        let videos = Array(items.filter { $0.isVideo }.prefix(20))
+        guard !videos.isEmpty else { return }
+
+        backgroundVideoWarmTask = Task(priority: .utility) { [weak self] in
+            for video in videos {
+                guard let self, !Task.isCancelled else { return }
+                if VideoDiskCache.shared.cachedFileURL(
+                    itemId: video.id,
+                    fileName: video.name,
+                    expectedSize: video.size
+                ) != nil {
+                    continue
+                }
+                while self.currentSlide?.tiles.contains(where: { $0.id == video.id }) == true {
+                    try? await Task.sleep(nanoseconds: 3_000_000_000)
+                    guard !Task.isCancelled else { return }
+                }
+                guard let remoteURL = self.mediaURL(for: video) else { continue }
+                _ = await VideoDiskCache.shared.prefetch(item: video, remoteURL: remoteURL)
             }
         }
     }

@@ -175,11 +175,13 @@ struct VideoTileBoxView: View {
     let isMuted: Bool
     let isPaused: Bool
     let isOutgoing: Bool
+    let needsOrientationProbe: Bool
     let onOrientationDetected: (CGSize) -> Void
     let shouldLoopShortVideo: (UUID) -> Bool
     let onVideoEnded: (UUID) -> Void
 
     @State private var posterImage: UIImage?
+    @State private var resolvedVideoURL: URL
 
     init(
         item: MediaItem,
@@ -190,6 +192,7 @@ struct VideoTileBoxView: View {
         isMuted: Bool,
         isPaused: Bool,
         isOutgoing: Bool,
+        needsOrientationProbe: Bool,
         onOrientationDetected: @escaping (CGSize) -> Void,
         shouldLoopShortVideo: @escaping (UUID) -> Bool,
         onVideoEnded: @escaping (UUID) -> Void
@@ -202,10 +205,17 @@ struct VideoTileBoxView: View {
         self.isMuted = isMuted
         self.isPaused = isPaused
         self.isOutgoing = isOutgoing
+        self.needsOrientationProbe = needsOrientationProbe
         self.onOrientationDetected = onOrientationDetected
         self.shouldLoopShortVideo = shouldLoopShortVideo
         self.onVideoEnded = onVideoEnded
         _posterImage = State(initialValue: ImageMemoryCache.shared.get("thumb:\(item.id)"))
+        let cachedURL = VideoDiskCache.shared.cachedFileURL(
+            itemId: item.id,
+            fileName: item.name,
+            expectedSize: item.size
+        )
+        _resolvedVideoURL = State(initialValue: cachedURL ?? videoURL)
     }
 
     var body: some View {
@@ -232,12 +242,13 @@ struct VideoTileBoxView: View {
                 }
 
                 VideoTileView(
-                    url: videoURL,
+                    url: resolvedVideoURL,
                     slideId: slideId,
                     isHero: isHero,
                     isMuted: isOutgoing ? true : isMuted,
                     isPaused: isPaused,
                     isOutgoing: isOutgoing,
+                    needsOrientationProbe: needsOrientationProbe,
                     onOrientationDetected: onOrientationDetected,
                     shouldLoopShortVideo: shouldLoopShortVideo,
                     onVideoEnded: onVideoEnded
@@ -282,6 +293,7 @@ struct VideoTileView: UIViewRepresentable {
     let isMuted: Bool
     let isPaused: Bool
     let isOutgoing: Bool
+    let needsOrientationProbe: Bool
     let onOrientationDetected: (CGSize) -> Void
     let shouldLoopShortVideo: (UUID) -> Bool
     let onVideoEnded: (UUID) -> Void
@@ -352,6 +364,13 @@ struct VideoTileView: UIViewRepresentable {
         let playerItem = AVPlayerItem(asset: asset)
         let player = AVPlayer(playerItem: playerItem)
         player.isMuted = isOutgoing ? true : isMuted
+        if url.isFileURL {
+            player.automaticallyWaitsToMinimizeStalling = false
+            playerItem.preferredForwardBufferDuration = 0
+        } else {
+            player.automaticallyWaitsToMinimizeStalling = true
+            playerItem.preferredForwardBufferDuration = 4.0
+        }
 
         view.playerLayer.player = player
         view.playerLayer.videoGravity = isHero ? .resizeAspect : .resizeAspectFill
@@ -391,15 +410,17 @@ struct VideoTileView: UIViewRepresentable {
             }
         }
 
-        context.coordinator.sizeTask = Task {
-            if let tracks = try? await asset.loadTracks(withMediaType: .video),
-               let track = tracks.first,
-               let natural = try? await track.load(.naturalSize),
-               let transform = try? await track.load(.preferredTransform) {
-                let rect = CGRect(origin: .zero, size: natural).applying(transform)
-                let resolved = CGSize(width: abs(rect.width), height: abs(rect.height))
-                await MainActor.run {
-                    onOrientationDetected(resolved)
+        if needsOrientationProbe {
+            context.coordinator.sizeTask = Task {
+                if let tracks = try? await asset.loadTracks(withMediaType: .video),
+                   let track = tracks.first,
+                   let natural = try? await track.load(.naturalSize),
+                   let transform = try? await track.load(.preferredTransform) {
+                    let rect = CGRect(origin: .zero, size: natural).applying(transform)
+                    let resolved = CGSize(width: abs(rect.width), height: abs(rect.height))
+                    await MainActor.run {
+                        onOrientationDetected(resolved)
+                    }
                 }
             }
         }

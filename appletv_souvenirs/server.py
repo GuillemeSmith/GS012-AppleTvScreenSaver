@@ -26,7 +26,7 @@ import urllib.parse
 import xml.sax.saxutils as xmlutils
 
 from qrcode_svg import generate_qr_svg
-from storage import GoogleDriveStorageBackend, LocalStorageBackend
+from storage import GoogleDriveStorageBackend, LocalStorageBackend, parse_range_header
 
 BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
@@ -309,6 +309,7 @@ class MediaHTTPServer(ThreadingHTTPServer):
 
 class LANOnlyMediaHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    disable_nagle_algorithm = True
     server: MediaHTTPServer
 
     def log_message(self, format: str, *args: Any) -> None:
@@ -423,7 +424,47 @@ class LANOnlyMediaHandler(BaseHTTPRequestHandler):
         ctx = self._ctx()
         backend = ctx.active_backend()
         range_hdr = self.headers.get("Range")
-        opened = backend.open_stream(item_id, None if head_only else range_hdr)
+
+        if head_only:
+            item = backend.get_by_id(item_id)
+            if not item:
+                self._send_bytes(HTTPStatus.NOT_FOUND, b"Not found", "text/plain", head_only=True)
+                return
+            total_size = int(item.get("size") or 0)
+            headers: dict[str, str] = {
+                "Content-Type": item["mime_type"],
+                "Accept-Ranges": "bytes",
+                "ETag": f'"{item["id"]}"',
+                "Last-Modified": formatdate(item["mtime"], usegmt=True),
+                "Cache-Control": "private, max-age=86400",
+            }
+            status = 200
+            if range_hdr and total_size > 0:
+                parsed = parse_range_header(range_hdr, total_size)
+                if parsed == "invalid":
+                    status = 416
+                    headers["Content-Range"] = f"bytes */{total_size}"
+                    headers["Content-Length"] = "0"
+                elif parsed is not None:
+                    start, end = parsed
+                    status = 206
+                    headers["Content-Range"] = f"bytes {start}-{end}/{total_size}"
+                    headers["Content-Length"] = str(end - start + 1)
+                else:
+                    headers["Content-Length"] = str(total_size)
+            else:
+                headers["Content-Length"] = str(total_size)
+
+            try:
+                self.send_response(status)
+                for k, v in headers.items():
+                    self.send_header(k, v)
+                self.end_headers()
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                pass
+            return
+
+        opened = backend.open_stream(item_id, range_hdr)
         if opened is None:
             self._send_bytes(HTTPStatus.NOT_FOUND, b"Not found", "text/plain", head_only=head_only)
             return

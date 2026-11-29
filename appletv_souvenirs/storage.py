@@ -20,7 +20,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-CHUNK_SIZE = 65536
+CHUNK_SIZE = 262144
 
 IMAGE_EXTENSIONS = {
     ".jpg",
@@ -395,7 +395,7 @@ class LocalStorageBackend:
                 "Accept-Ranges": "bytes",
                 "ETag": etag,
                 "Last-Modified": last_mod,
-                "Cache-Control": "no-cache",
+                "Cache-Control": "private, max-age=86400",
             }
         else:
             start, end = parsed
@@ -408,7 +408,7 @@ class LocalStorageBackend:
                 "Accept-Ranges": "bytes",
                 "ETag": etag,
                 "Last-Modified": last_mod,
-                "Cache-Control": "no-cache",
+                "Cache-Control": "private, max-age=86400",
             }
 
         def chunk_iter() -> Iterator[bytes]:
@@ -447,11 +447,34 @@ class GoogleDriveStorageBackend:
         self._save_cfg = config_saver
         self._token_lock = threading.Lock()
         self._cache_lock = threading.Lock()
+        self._pool_lock = threading.Lock()
+        self._conn_pool: dict[str, list[http.client.HTTPSConnection]] = {}
         self._items_cache: list[dict[str, Any]] = []
         self._items_cache_ts: float = 0.0
         self._thumb_links: dict[str, str] = {}
         self._thumb_cache: OrderedDict[str, tuple[bytes, str]] = OrderedDict()
         self._pending_device: dict[str, Any] | None = None
+
+    def _checkout_conn(self, host: str, timeout: int = 60) -> http.client.HTTPSConnection:
+        with self._pool_lock:
+            bucket = self._conn_pool.get(host)
+            if bucket:
+                return bucket.pop()
+        return http.client.HTTPSConnection(host, timeout=timeout)
+
+    def _checkin_conn(self, host: str, conn: http.client.HTTPSConnection) -> None:
+        try:
+            with self._pool_lock:
+                bucket = self._conn_pool.setdefault(host, [])
+                if len(bucket) < 6:
+                    bucket.append(conn)
+                    return
+        except Exception:
+            pass
+        try:
+            conn.close()
+        except Exception:
+            pass
 
     def is_connected(self) -> bool:
         cfg = self._get_cfg().get("gdrive", {})
@@ -922,15 +945,31 @@ class GoogleDriveStorageBackend:
         path = f"/drive/v3/files/{urllib.parse.quote(item_id)}?alt=media"
         conn: http.client.HTTPSConnection | None = None
         resp: http.client.HTTPResponse | None = None
+        final_host = host
 
         for _ in range(4):
-            conn = http.client.HTTPSConnection(host, timeout=60)
-            conn.request("GET", path, headers=req_headers)
-            resp = conn.getresponse()
+            req_host = host
+            conn = self._checkout_conn(req_host, timeout=60)
+            try:
+                conn.request("GET", path, headers=req_headers)
+                resp = conn.getresponse()
+            except (http.client.HTTPException, OSError):
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                conn = http.client.HTTPSConnection(req_host, timeout=60)
+                conn.request("GET", path, headers=req_headers)
+                resp = conn.getresponse()
+
+            final_host = req_host
             if resp.status in (301, 302, 303, 307, 308):
                 loc = resp.getheader("Location")
                 resp.read()
-                conn.close()
+                if not resp.will_close:
+                    self._checkin_conn(req_host, conn)
+                else:
+                    conn.close()
                 if not loc:
                     return None
                 parts = urllib.parse.urlsplit(loc)
@@ -947,13 +986,19 @@ class GoogleDriveStorageBackend:
 
         if resp.status == 404:
             resp.read()
-            conn.close()
+            if not resp.will_close:
+                self._checkin_conn(final_host, conn)
+            else:
+                conn.close()
             return None
 
         if resp.status == 416:
             cr = resp.getheader("Content-Range") or f"bytes */{item['size']}"
             resp.read()
-            conn.close()
+            if not resp.will_close:
+                self._checkin_conn(final_host, conn)
+            else:
+                conn.close()
             return 416, {"Content-Range": cr, "Accept-Ranges": "bytes", "Content-Length": "0"}, iter(())
 
         out_headers: dict[str, str] = {
@@ -961,7 +1006,7 @@ class GoogleDriveStorageBackend:
             "Accept-Ranges": "bytes",
             "ETag": f'"{item_id}"',
             "Last-Modified": formatdate(item["mtime"], usegmt=True),
-            "Cache-Control": "no-cache",
+            "Cache-Control": "private, max-age=86400",
         }
         if resp.getheader("Content-Length"):
             out_headers["Content-Length"] = resp.getheader("Content-Length") or str(item["size"])
@@ -971,12 +1016,15 @@ class GoogleDriveStorageBackend:
         active_conn = conn
         active_resp = resp
         status = resp.status
+        pool_host = final_host
 
         def chunk_iter() -> Iterator[bytes]:
+            eof_reached = False
             try:
                 while True:
                     chunk = active_resp.read(CHUNK_SIZE)
                     if not chunk:
+                        eof_reached = True
                         break
                     yield chunk
             finally:
@@ -984,10 +1032,13 @@ class GoogleDriveStorageBackend:
                     active_resp.close()
                 except Exception:
                     pass
-                try:
-                    active_conn.close()
-                except Exception:
-                    pass
+                if eof_reached and not active_resp.will_close:
+                    self._checkin_conn(pool_host, active_conn)
+                else:
+                    try:
+                        active_conn.close()
+                    except Exception:
+                        pass
 
         return status, out_headers, chunk_iter()
 

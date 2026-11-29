@@ -423,6 +423,7 @@ private struct SlideCanvasView: View {
                 isMuted: client.effectiveMuted,
                 isPaused: client.isPaused,
                 isOutgoing: isOutgoing,
+                needsOrientationProbe: client.orientation(for: item) == .unknown,
                 onOrientationDetected: { size in
                     client.updateOrientation(for: item.id, size: size)
                 },

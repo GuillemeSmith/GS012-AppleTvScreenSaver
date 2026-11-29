@@ -1,6 +1,6 @@
 name: "Apple TV Souvenirs (Serveur Média Local)"
 slug: "appletv_souvenirs"
-version: "1.1.1"
+version: "1.2.0"
 description: "Serveur ultra-léger Wi-Fi local pour afficher photos et vidéos sur Apple TV (Stockage local ou Google Drive 5 To)"
 url: "https://github.com/GuillemeSmith/GS012-AppleTvScreenSaver"
 arch:
