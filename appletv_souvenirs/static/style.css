@@ -567,7 +567,8 @@ code {
   color: var(--muted);
 }
 
-.field input {
+.field input,
+.field select {
   width: 100%;
   padding: 10px 12px;
   border-radius: 9px;

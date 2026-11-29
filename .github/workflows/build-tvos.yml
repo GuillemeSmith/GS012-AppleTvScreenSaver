@@ -1,0 +1,57 @@
+name: Build Apple TV Souvenirs (tvOS IPA)
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "tvos_app/**"
+      - ".github/workflows/build-tvos.yml"
+  workflow_dispatch:
+
+jobs:
+  build-tvos:
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        working-directory: tvos_app
+        run: xcodegen generate
+
+      - name: Build unsigned tvOS app
+        run: |
+          xcodebuild \
+            -project tvos_app/AppleTVSouvenirs.xcodeproj \
+            -scheme AppleTVSouvenirs \
+            -sdk appletvos \
+            -configuration Release \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Package unsigned IPA
+        run: |
+          mkdir -p Payload
+          APP_PATH=$(find build/Build/Products/Release-appletvos -maxdepth 1 -name "*.app" -type d | head -n 1)
+          if [ -z "$APP_PATH" ]; then
+            echo "Error: AppleTVSouvenirs.app not found!"
+            exit 1
+          fi
+          cp -R "$APP_PATH" Payload/
+          zip -r AppleTVSouvenirs.ipa Payload
+          rm -rf Payload
+
+      - name: Upload AppleTVSouvenirs.ipa
+        uses: actions/upload-artifact@v4
+        with:
+          name: AppleTVSouvenirs-tvOS-IPA
+          path: AppleTVSouvenirs.ipa
+          retention-days: 90

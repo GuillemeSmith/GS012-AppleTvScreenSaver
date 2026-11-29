@@ -117,7 +117,18 @@
       </div>
       <div class="modal-body guide-body">
         <div class="guide-block">
-          <h4>Option 1 — App gratuite sur Apple TV (Photos + Vidéos)</h4>
+          <h4>Option 1 — App native Apple TV Souvenirs (Mosaïque + Vidéos + Horloge)</h4>
+          <p>Installez le fichier <code>AppleTVSouvenirs.ipa</code> (compilé via GitHub Actions) sur votre Apple TV avec <strong>atvloadly</strong>, puis entrez l'adresse du serveur :</p>
+          <div class="copy-row">
+            <span>Serveur :</span>
+            <code id="atv-server-url"></code>
+            <button class="btn btn-small copy-target" data-target="atv-server-url" type="button">Copier</button>
+          </div>
+          <p class="hint">Cette app affiche la mosaïque animée (photos + vidéos mélangées, plusieurs verticales côte à côte) et l'heure directement dans l'Apple TV, sans iPhone/Mac.</p>
+        </div>
+
+        <div class="guide-block">
+          <h4>Option 2 — App gratuite App Store sur Apple TV (Owlfiles / VLC)</h4>
           <p>Installez <strong>Owlfiles</strong> ou <strong>VLC</strong> gratuitement depuis l'App Store de l'Apple TV, puis ajoutez un serveur <strong>WebDAV</strong> (ou un flux réseau M3U dans VLC) :</p>
           <div class="copy-row">
             <span>WebDAV :</span>
@@ -133,7 +144,7 @@
         </div>
 
         <div class="guide-block">
-          <h4>Option 2 — Diaporama Ken Burns + Vidéos via AirPlay</h4>
+          <h4>Option 3 — Diaporama Ken Burns + Vidéos via AirPlay</h4>
           <p>Ouvrez le lecteur plein écran sur votre iPhone, iPad ou Mac et envoyez l'écran vers l'Apple TV avec <strong>AirPlay</strong> :</p>
           <div class="copy-row">
             <span>Lecteur TV :</span>
@@ -143,7 +154,7 @@
         </div>
 
         <div class="guide-block">
-          <h4>Option 3 — Économiseur d'écran natif Apple TV (Photos uniquement)</h4>
+          <h4>Option 4 — Économiseur d'écran natif Apple TV (Photos uniquement)</h4>
           <p>Apple limite le screensaver système natif aux photos via <strong>iCloud</strong> ou <strong>Partage à domicile iTunes</strong> (sur PC/Mac). En mode stockage local, pointez iTunes vers le dossier de médias du serveur ; ou utilisez l'app gratuite <strong>TV Gallery for Google Photos</strong> si vos photos sont dans Google.</p>
         </div>
       </div>
@@ -239,7 +250,14 @@
         </section>
 
         <section class="settings-section">
-          <h4>2. Diaporama Mode TV (<code>/tv</code>)</h4>
+          <h4>2. Diaporama Mode TV (<code>/tv</code> &amp; App Apple TV)</h4>
+          <label class="field">
+            <span>Disposition de l'écran</span>
+            <select id="ss-layout">
+              <option value="mosaic">Mosaïque animée (Photos + Vidéos, style Apple TV)</option>
+              <option value="single">Un seul média plein écran</option>
+            </select>
+          </label>
           <div class="grid-2">
             <label class="field">
               <span>Durée par photo (secondes)</span>

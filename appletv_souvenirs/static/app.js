@@ -98,6 +98,7 @@
 
     $("lan-url-text").textContent = status.lan_url;
     $("qr-img").src = `/api/qr.svg?text=${encodeURIComponent(status.lan_url)}`;
+    $("atv-server-url").textContent = status.lan_url;
     $("atv-webdav-url").textContent = status.webdav_url;
     $("atv-m3u-url").textContent = status.playlist_url;
     $("atv-tv-url").textContent = status.tv_url;
@@ -357,6 +358,7 @@
         $("require-pin-read").checked = !!s.require_pin_for_read;
 
         const ss = s.slideshow || {};
+        $("ss-layout").value = ss.layout_mode || "mosaic";
         $("ss-duration").value = ss.photo_duration_sec || 8;
         $("ss-shuffle").checked = ss.shuffle !== false;
         $("ss-mute").checked = !!ss.mute_videos;
@@ -509,6 +511,7 @@
             local_dir: $("local-dir-input").value.trim(),
             require_pin_for_read: $("require-pin-read").checked,
             slideshow: {
+              layout_mode: $("ss-layout").value || "mosaic",
               photo_duration_sec: Number($("ss-duration").value) || 8,
               shuffle: $("ss-shuffle").checked,
               mute_videos: $("ss-mute").checked,

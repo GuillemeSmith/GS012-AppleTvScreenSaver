@@ -50,7 +50,25 @@ Si vous utilisez déjà *Google Drive pour ordinateur* sur Windows (ex. lecteur 
 
 ---
 
-## Afficher sur l'Apple TV (gratuitement)
+## Installer l'application native Apple TV (`Apple TV Souvenirs`)
+
+L'application native tvOS (`tvos_app/`) affiche directement sur l'Apple TV la **mosaïque animée plein écran** (photos + vidéos mélangées dans les tuiles, plusieurs photos/vidéos verticales côte à côte, Bento, horloge) sans iPhone ni Mac allumé.
+
+1. **Compiler gratuitement l'`.ipa` via GitHub Actions** :
+   - Poussez le dépôt sur GitHub (`git push`).
+   - Ouvrez l'onglet **Actions** de votre dépôt GitHub → **Build Apple TV Souvenirs (tvOS IPA)** (lancez-le manuellement avec *Run workflow* si besoin).
+   - Téléchargez l'artefact **`AppleTVSouvenirs-tvOS-IPA`** et décompressez **`AppleTVSouvenirs.ipa`**.
+2. **Installer et renouveler automatiquement sans fil avec `atvloadly`** :
+   - Sur **Windows**, installez l'application native **`atvloadly-*-setup.exe`** depuis [github.com/bitxeno/atvloadly/releases](https://github.com/bitxeno/atvloadly/releases) *(sur Windows, la version native gère directement la découverte Wi-Fi/mDNS de l'Apple TV, contrairement à Docker Desktop qui isole le réseau en NAT ; sur un serveur **Linux**, utilisez `bitxeno/atvloadly:latest` en Docker avec `/var/run/dbus` et `/var/run/avahi-daemon`)*.
+   - Sur l'Apple TV : **Réglages → Télécommandes et appareils → App Remote et appareils**.
+   - Jumelez l'Apple TV dans `atvloadly`, connectez un compte Apple gratuit *(un compte secondaire dédié est conseillé)*, puis ajoutez `AppleTVSouvenirs.ipa`. **`atvloadly` re-signera automatiquement l'app en Wi-Fi avant l'expiration des 7 jours** tant que le PC est allumé sur le réseau de temps en temps.
+3. **Configurer l'app et l'automatisation Home Assistant** :
+   - Au premier lancement sur l'Apple TV, appuyez sur **Menu / Retour** pour saisir l'adresse du serveur (`http://<IP_DU_PI>:8090`).
+   - Dans Home Assistant, utilisez `media_player.select_source` avec `source: "Apple TV Souvenirs"` pour lancer le screensaver automatiquement quand l'Apple TV est inactive.
+
+---
+
+## Afficher sur l'Apple TV (autres méthodes gratuites)
 
 1. **VLC ou Owlfiles sur Apple TV (100 % gratuit — Photos + Vidéos)** :
    - Installez **Owlfiles** ou **VLC** depuis l'App Store de l'Apple TV.

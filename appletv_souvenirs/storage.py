@@ -69,6 +69,37 @@ def register_mime_types() -> None:
 register_mime_types()
 
 
+def _extract_media_dimensions(file_obj: dict[str, Any], kind: str) -> tuple[int, int, str]:
+    """Extract (width, height, orientation) from Google Drive media metadata."""
+    meta_key = "imageMediaMetadata" if kind == "image" else "videoMediaMetadata"
+    meta = file_obj.get(meta_key)
+    if not isinstance(meta, dict):
+        return 0, 0, "unknown"
+    try:
+        width = int(meta.get("width") or 0)
+        height = int(meta.get("height") or 0)
+    except (TypeError, ValueError):
+        return 0, 0, "unknown"
+
+    if kind == "image":
+        try:
+            rotation = int(meta.get("rotation") or 0)
+        except (TypeError, ValueError):
+            rotation = 0
+        if rotation in (1, 3, 90, 270):
+            width, height = height, width
+
+    if width <= 0 or height <= 0:
+        return 0, 0, "unknown"
+    if height > width * 1.05:
+        orientation = "portrait"
+    elif width >= height * 1.05:
+        orientation = "landscape"
+    else:
+        orientation = "square"
+    return width, height, orientation
+
+
 def guess_media_info(filename: str, fallback_mime: str | None = None) -> tuple[str, str] | None:
     """Return (kind, mime_type) if filename/mime is a supported image or video, else None."""
     ext = Path(filename).suffix.lower()
@@ -222,6 +253,9 @@ class LocalStorageBackend:
                     "mime_type": mime_type,
                     "size": st.st_size,
                     "mtime": float(st.st_mtime),
+                    "width": 0,
+                    "height": 0,
+                    "orientation": "unknown",
                 }
             )
         items.sort(key=lambda x: x["mtime"], reverse=True)
@@ -252,6 +286,9 @@ class LocalStorageBackend:
             "mime_type": mime_type,
             "size": st.st_size,
             "mtime": float(st.st_mtime),
+            "width": 0,
+            "height": 0,
+            "orientation": "unknown",
         }
 
     def save_stream(
@@ -703,7 +740,10 @@ class GoogleDriveStorageBackend:
             params: dict[str, str] = {
                 "q": f"'{folder_id}' in parents and trashed = false",
                 "pageSize": "1000",
-                "fields": "nextPageToken,files(id,name,mimeType,size,modifiedTime,thumbnailLink)",
+                "fields": (
+                    "nextPageToken,files(id,name,mimeType,size,modifiedTime,thumbnailLink,"
+                    "imageMediaMetadata(width,height,rotation),videoMediaMetadata(width,height))"
+                ),
             }
             if page_token:
                 params["pageToken"] = page_token
@@ -745,6 +785,7 @@ class GoogleDriveStorageBackend:
             file_id = f["id"]
             if f.get("thumbnailLink"):
                 new_thumbs[file_id] = f["thumbnailLink"]
+            width, height, orientation = _extract_media_dimensions(f, kind)
             items.append(
                 {
                     "id": file_id,
@@ -753,6 +794,9 @@ class GoogleDriveStorageBackend:
                     "mime_type": mime_type,
                     "size": int(f.get("size") or 0),
                     "mtime": self._parse_drive_time(f.get("modifiedTime")),
+                    "width": width,
+                    "height": height,
+                    "orientation": orientation,
                 }
             )
 

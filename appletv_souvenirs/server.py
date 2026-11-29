@@ -110,8 +110,11 @@ class ConfigManager:
                             "mute_videos": False,
                             "show_clock": True,
                             "show_qr_on_tv": False,
+                            "layout_mode": "mosaic",
                         },
                     )
+                    if isinstance(cfg.get("slideshow"), dict):
+                        cfg["slideshow"].setdefault("layout_mode", "mosaic")
                     cfg.setdefault(
                         "gdrive",
                         {
@@ -150,6 +153,7 @@ class ConfigManager:
                 "mute_videos": False,
                 "show_clock": True,
                 "show_qr_on_tv": False,
+                "layout_mode": "mosaic",
             },
             "gdrive": {
                 "client_id": "",
@@ -909,6 +913,8 @@ class LANOnlyMediaHandler(BaseHTTPRequestHandler):
                 for flag in ("shuffle", "mute_videos", "show_clock", "show_qr_on_tv"):
                     if flag in incoming:
                         ss[flag] = bool(incoming[flag])
+                if incoming.get("layout_mode") in ("mosaic", "single"):
+                    ss["layout_mode"] = incoming["layout_mode"]
 
             ctx.config_mgr.save(cfg)
             self._send_json(HTTPStatus.OK, {"ok": True, "status": self._build_status_payload()})
