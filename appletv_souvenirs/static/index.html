@@ -1,0 +1,298 @@
+<!doctype html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Apple TV Souvenirs — Serveur Média Wi-Fi</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-icon" aria-hidden="true">📺</span>
+      <div>
+        <h1>Apple TV Souvenirs</h1>
+        <p class="subtitle">Serveur local Wi-Fi uniquement</p>
+      </div>
+    </div>
+    <div class="topbar-actions">
+      <span id="storage-pill" class="pill">📁 Stockage Local</span>
+      <button id="auth-btn" class="btn btn-secondary" type="button">🔒 Verrouillé</button>
+      <a class="btn btn-primary" href="/tv" target="_blank" rel="noopener">▶ Mode TV</a>
+      <button id="appletv-btn" class="btn btn-secondary" type="button">📡 Apple TV</button>
+      <button id="settings-btn" class="btn btn-secondary" type="button">⚙️ Réglages</button>
+    </div>
+  </header>
+
+  <main class="container">
+    <div id="default-pin-banner" class="banner warning hidden">
+      <span>⚠️ Code PIN par défaut actif (<code>1234</code>). Changez-le dans <strong>Réglages</strong> pour sécuriser l'ajout et la suppression.</span>
+      <button id="banner-settings-btn" class="btn btn-small" type="button">Changer le PIN</button>
+    </div>
+
+    <section class="top-grid">
+      <div class="card share-card">
+        <div class="share-text">
+          <h2>Partage Wi-Fi instantané</h2>
+          <p>Connectez votre téléphone au même Wi-Fi, scannez ce code QR ou ouvrez l'adresse ci-dessous pour déposer vos photos et vidéos.</p>
+          <div class="copy-row">
+            <code id="lan-url-text">Chargement...</code>
+            <button id="copy-lan-btn" class="btn btn-small" type="button">Copier</button>
+          </div>
+          <p class="hint">🔒 Bloqué depuis Internet : accessible uniquement sur votre réseau local.</p>
+        </div>
+        <div class="qr-box">
+          <img id="qr-img" alt="QR Code Wi-Fi" width="136" height="136">
+        </div>
+      </div>
+
+      <div id="drop-zone" class="card upload-card">
+        <input id="file-input" type="file" multiple accept="image/*,video/*,.heic,.heif,.mov,.mp4,.m4v,.mkv,.avi,.webp" hidden>
+        <div class="upload-icon" aria-hidden="true">📸</div>
+        <h2>Ajouter des photos &amp; vidéos</h2>
+        <p>Glissez-déposez vos fichiers ici ou choisissez depuis votre appareil.</p>
+        <button id="pick-files-btn" class="btn btn-primary btn-large" type="button">Choisir des fichiers</button>
+        <p class="hint">Envoi direct en flux continu (compatible gros fichiers 4K &amp; iPhone HEIC/MOV)</p>
+      </div>
+    </section>
+
+    <section id="upload-progress-panel" class="card progress-panel hidden">
+      <div class="panel-header">
+        <h3 id="upload-overall-title">Envoi en cours...</h3>
+        <span id="upload-overall-pct">0%</span>
+      </div>
+      <div class="progress-track">
+        <div id="upload-overall-bar" class="progress-fill"></div>
+      </div>
+      <div id="upload-file-list" class="upload-file-list"></div>
+    </section>
+
+    <section class="gallery-section">
+      <div class="gallery-toolbar">
+        <div class="filter-tabs" role="tablist">
+          <button class="tab active" data-filter="all" type="button">Tous</button>
+          <button class="tab" data-filter="image" type="button">Photos</button>
+          <button class="tab" data-filter="video" type="button">Vidéos</button>
+        </div>
+        <div class="gallery-meta">
+          <span id="gallery-stats">0 fichier</span>
+          <button id="refresh-btn" class="btn btn-small" type="button">↻ Actualiser</button>
+        </div>
+      </div>
+      <div id="gallery-grid" class="gallery-grid"></div>
+      <div id="empty-state" class="empty-state hidden">
+        <p>Aucun média pour le moment. Ajoutez vos premières photos ou vidéos ci-dessus !</p>
+      </div>
+    </section>
+  </main>
+
+  <!-- Modal PIN -->
+  <div id="pin-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="pin-modal-title">
+    <div class="modal-card modal-sm">
+      <div class="modal-header">
+        <h3 id="pin-modal-title">Code PIN requis</h3>
+        <button class="modal-close" data-close="pin-modal" type="button" aria-label="Fermer">✕</button>
+      </div>
+      <form id="pin-form">
+        <p class="modal-desc">Entrez le code PIN pour ajouter, supprimer ou modifier les réglages.</p>
+        <label class="field">
+          <span>Code PIN</span>
+          <input id="pin-input" type="password" inputmode="numeric" autocomplete="current-password" placeholder="••••" required>
+        </label>
+        <p id="pin-error" class="error-text hidden"></p>
+        <div class="modal-footer">
+          <button class="btn btn-secondary" data-close="pin-modal" type="button">Annuler</button>
+          <button class="btn btn-primary" type="submit">Déverrouiller</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Modal Connecter Apple TV -->
+  <div id="appletv-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="atv-modal-title">
+    <div class="modal-card modal-lg">
+      <div class="modal-header">
+        <h3 id="atv-modal-title">Connecter l'Apple TV gratuitement</h3>
+        <button class="modal-close" data-close="appletv-modal" type="button" aria-label="Fermer">✕</button>
+      </div>
+      <div class="modal-body guide-body">
+        <div class="guide-block">
+          <h4>Option 1 — App gratuite sur Apple TV (Photos + Vidéos)</h4>
+          <p>Installez <strong>Owlfiles</strong> ou <strong>VLC</strong> gratuitement depuis l'App Store de l'Apple TV, puis ajoutez un serveur <strong>WebDAV</strong> (ou un flux réseau M3U dans VLC) :</p>
+          <div class="copy-row">
+            <span>WebDAV :</span>
+            <code id="atv-webdav-url"></code>
+            <button class="btn btn-small copy-target" data-target="atv-webdav-url" type="button">Copier</button>
+          </div>
+          <div class="copy-row">
+            <span>Playlist M3U (VLC) :</span>
+            <code id="atv-m3u-url"></code>
+            <button class="btn btn-small copy-target" data-target="atv-m3u-url" type="button">Copier</button>
+          </div>
+          <p class="hint">Astuce : dans VLC ou Owlfiles, si un nom d'utilisateur est demandé, laissez vide (sauf si vous activez le PIN en lecture).</p>
+        </div>
+
+        <div class="guide-block">
+          <h4>Option 2 — Diaporama Ken Burns + Vidéos via AirPlay</h4>
+          <p>Ouvrez le lecteur plein écran sur votre iPhone, iPad ou Mac et envoyez l'écran vers l'Apple TV avec <strong>AirPlay</strong> :</p>
+          <div class="copy-row">
+            <span>Lecteur TV :</span>
+            <code id="atv-tv-url"></code>
+            <button class="btn btn-small copy-target" data-target="atv-tv-url" type="button">Copier</button>
+          </div>
+        </div>
+
+        <div class="guide-block">
+          <h4>Option 3 — Économiseur d'écran natif Apple TV (Photos uniquement)</h4>
+          <p>Apple limite le screensaver système natif aux photos via <strong>iCloud</strong> ou <strong>Partage à domicile iTunes</strong> (sur PC/Mac). En mode stockage local, pointez iTunes vers le dossier de médias du serveur ; ou utilisez l'app gratuite <strong>TV Gallery for Google Photos</strong> si vos photos sont dans Google.</p>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-primary" data-close="appletv-modal" type="button">Compris</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Modal Réglages -->
+  <div id="settings-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="settings-modal-title">
+    <div class="modal-card modal-lg">
+      <div class="modal-header">
+        <h3 id="settings-modal-title">Réglages du serveur</h3>
+        <button class="modal-close" data-close="settings-modal" type="button" aria-label="Fermer">✕</button>
+      </div>
+      <div class="modal-body settings-body">
+        <section class="settings-section">
+          <h4>1. Stockage des photos &amp; vidéos</h4>
+          <div class="radio-group">
+            <label class="radio-card">
+              <input type="radio" name="storage_mode" value="local" checked>
+              <div>
+                <strong>Dossier local (PC ou Raspberry Pi)</strong>
+                <p>Zéro compte requis. Peut aussi pointer vers votre dossier Google Drive Desktop (ex: <code>G:\Mon Drive\AppleTV-Souvenirs</code>).</p>
+              </div>
+            </label>
+            <label class="radio-card">
+              <input type="radio" name="storage_mode" value="gdrive">
+              <div>
+                <strong>Google Drive Cloud (5 To — 0 Mo sur le serveur)</strong>
+                <p>Utilise directement votre abonnement Google AI Pro (5 To). Idéal sur Raspberry Pi pour ne pas remplir la carte SD.</p>
+              </div>
+            </label>
+          </div>
+
+          <div id="local-settings-box" class="sub-box">
+            <label class="field">
+              <span>Chemin du dossier local</span>
+              <input id="local-dir-input" type="text" placeholder="/data/medias">
+            </label>
+          </div>
+
+          <div id="gdrive-settings-box" class="sub-box hidden">
+            <div class="gdrive-status-row">
+              <span id="gdrive-status-badge" class="pill">Non connecté</span>
+              <button id="gdrive-disconnect-btn" class="btn btn-danger btn-small hidden" type="button">Déconnecter</button>
+            </div>
+            <details class="mini-guide">
+              <summary>Comment connecter votre Google Drive 5 To (gratuit, 3 min)</summary>
+              <ol>
+                <li>Ouvrez <a href="https://console.cloud.google.com/" target="_blank" rel="noopener">Google Cloud Console</a> et créez un projet gratuit.</li>
+                <li>Dans <em>API et services → Bibliothèque</em>, activez <strong>Google Drive API</strong>.</li>
+                <li>Dans <em>Écran de consentement OAuth</em>, choisissez <strong>Externe</strong>, ajoutez votre email en <em>Utilisateur test</em>.</li>
+                <li>Dans <em>Identifiants → Créer → ID client OAuth</em>, choisissez <strong>Téléviseurs et appareils à saisie limitée</strong> (ou <em>Application de bureau</em>).</li>
+                <li>Copiez le <strong>Client ID</strong> et le <strong>Client Secret</strong> ci-dessous puis cliquez sur <strong>Connecter Google Drive</strong>.</li>
+              </ol>
+              <p class="hint">Sécurité : le serveur utilise uniquement la permission restreinte <code>drive.file</code> (il ne peut lire que son propre dossier <code>AppleTV-Souvenirs</code>).</p>
+            </details>
+            <div class="grid-2">
+              <label class="field">
+                <span>Client ID Google</span>
+                <input id="gd-client-id" type="text" placeholder="123456789-xxxx.apps.googleusercontent.com">
+              </label>
+              <label class="field">
+                <span>Client Secret Google</span>
+                <input id="gd-client-secret" type="password" placeholder="GOCSPX-...">
+              </label>
+            </div>
+            <label class="field">
+              <span>Nom du dossier sur Google Drive</span>
+              <input id="gd-folder-name" type="text" value="AppleTV-Souvenirs">
+            </label>
+            <button id="gdrive-connect-btn" class="btn btn-primary" type="button">Connecter Google Drive</button>
+
+            <div id="gd-device-box" class="auth-flow-box hidden">
+              <p>Ouvrez <a id="gd-verify-link" href="https://www.google.com/device" target="_blank" rel="noopener">https://www.google.com/device</a> et entrez ce code :</p>
+              <div id="gd-user-code" class="device-code">----</div>
+              <p class="hint" id="gd-poll-status">En attente de votre validation sur Google...</p>
+            </div>
+
+            <div id="gd-code-box" class="auth-flow-box hidden">
+              <p>1. Ouvrez le lien d'autorisation Google ci-dessous et validez l'accès :</p>
+              <p><a id="gd-auth-link" class="btn btn-small btn-primary" href="#" target="_blank" rel="noopener">Ouvrir la page Google</a></p>
+              <label class="field">
+                <span>2. Collez ici l'URL de redirection complète (ou le code) :</span>
+                <input id="gd-auth-code-input" type="text" placeholder="http://localhost:8090/api/gdrive/callback?code=...">
+              </label>
+              <button id="gd-exchange-btn" class="btn btn-primary btn-small" type="button">Valider le code</button>
+            </div>
+            <p id="gdrive-error" class="error-text hidden"></p>
+          </div>
+        </section>
+
+        <section class="settings-section">
+          <h4>2. Diaporama Mode TV (<code>/tv</code>)</h4>
+          <div class="grid-2">
+            <label class="field">
+              <span>Durée par photo (secondes)</span>
+              <input id="ss-duration" type="number" min="3" max="120" value="8">
+            </label>
+            <div class="toggles-col">
+              <label class="checkbox-row"><input id="ss-shuffle" type="checkbox" checked> <span>Ordre aléatoire</span></label>
+              <label class="checkbox-row"><input id="ss-mute" type="checkbox"> <span>Couper le son des vidéos</span></label>
+              <label class="checkbox-row"><input id="ss-clock" type="checkbox" checked> <span>Afficher l'heure</span></label>
+              <label class="checkbox-row"><input id="ss-qr" type="checkbox"> <span>Afficher le QR code Wi-Fi</span></label>
+            </div>
+          </div>
+        </section>
+
+        <section class="settings-section">
+          <h4>3. Sécurité &amp; Code PIN</h4>
+          <label class="checkbox-row">
+            <input id="require-pin-read" type="checkbox">
+            <span>Exiger le code PIN aussi pour afficher/lire les médias (par défaut : PIN requis uniquement pour ajouter/supprimer/configurer)</span>
+          </label>
+          <div class="grid-2 pin-change-grid">
+            <label class="field">
+              <span>PIN actuel</span>
+              <input id="pin-current" type="password" inputmode="numeric" placeholder="1234">
+            </label>
+            <label class="field">
+              <span>Nouveau PIN (4 à 12 caractères)</span>
+              <input id="pin-new" type="password" inputmode="numeric" placeholder="Nouveau PIN">
+            </label>
+          </div>
+          <div class="row-inline">
+            <button id="change-pin-btn" class="btn btn-secondary btn-small" type="button">Mettre à jour le PIN</button>
+            <span id="pin-change-msg" class="hint"></span>
+          </div>
+        </section>
+      </div>
+      <div class="modal-footer">
+        <span id="settings-msg" class="hint"></span>
+        <button class="btn btn-secondary" data-close="settings-modal" type="button">Fermer</button>
+        <button id="save-settings-btn" class="btn btn-primary" type="button">Enregistrer</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Lightbox Aperçu -->
+  <div id="lightbox" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="lightbox-inner">
+      <button id="lightbox-close" class="lightbox-close" type="button" aria-label="Fermer">✕</button>
+      <div id="lightbox-content" class="lightbox-content"></div>
+      <div id="lightbox-caption" class="lightbox-caption"></div>
+    </div>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

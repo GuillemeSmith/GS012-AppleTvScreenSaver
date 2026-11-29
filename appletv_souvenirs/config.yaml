@@ -1,0 +1,18 @@
+name: "Apple TV Souvenirs (Serveur Média Local)"
+slug: "appletv_souvenirs"
+version: "1.0.0"
+description: "Serveur ultra-léger Wi-Fi local pour afficher photos et vidéos sur Apple TV (Stockage local ou Google Drive 5 To)"
+url: "https://github.com/GuillemeSmith/GS012-AppleTvScreenSaver"
+arch:
+  - aarch64
+  - armv7
+  - amd64
+init: false
+host_network: true
+webui: "http://[HOST]:[PORT:8090]/"
+options:
+  port: 8090
+  initial_pin: "1234"
+schema:
+  port: port
+  initial_pin: str
