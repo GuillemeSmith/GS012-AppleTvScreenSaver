@@ -683,7 +683,7 @@
       if (document.visibilityState === "visible") {
         loadMedia(false);
       }
-    }, 15000);
+    }, 45000);
     document.addEventListener("visibilitychange", () => {
       if (document.visibilityState === "visible") {
         loadStatus().catch(() => {});

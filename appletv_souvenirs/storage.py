@@ -173,12 +173,13 @@ def _extract_media_dimensions(file_obj: dict[str, Any], kind: str) -> tuple[int,
 
 def guess_media_info(filename: str, fallback_mime: str | None = None) -> tuple[str, str] | None:
     """Return (kind, mime_type) if filename/mime is a supported image or video, else None."""
-    ext = Path(filename).suffix.lower()
+    lower_name = (filename or "").lower()
+    ext = Path(lower_name).suffix
     if ext in IMAGE_EXTENSIONS:
-        mime = mimetypes.guess_type(filename)[0] or fallback_mime or "image/jpeg"
+        mime = mimetypes.guess_type(lower_name)[0] or fallback_mime or "image/jpeg"
         return "image", mime
     if ext in VIDEO_EXTENSIONS:
-        mime = mimetypes.guess_type(filename)[0] or fallback_mime or "video/mp4"
+        mime = mimetypes.guess_type(lower_name)[0] or fallback_mime or "video/mp4"
         return "video", mime
     if fallback_mime:
         lower_mime = fallback_mime.lower().split(";")[0].strip()
@@ -257,8 +258,14 @@ class GoogleDriveStorageBackend:
 
     mode = "gdrive"
 
-    def __init__(self, config_getter: Any, config_saver: Any) -> None:
+    def __init__(
+        self,
+        config_getter: Any,
+        config_saver: Any,
+        config_readonly_getter: Any = None,
+    ) -> None:
         self._get_cfg = config_getter
+        self._get_cfg_ro = config_readonly_getter or config_getter
         self._save_cfg = config_saver
         self._token_lock = threading.Lock()
         self._cache_lock = threading.Lock()
@@ -268,6 +275,7 @@ class GoogleDriveStorageBackend:
         self._items_cache_ts: float = 0.0
         self._thumb_links: dict[str, str] = {}
         self._thumb_cache: OrderedDict[str, tuple[bytes, str]] = OrderedDict()
+        self._thumb_cache_bytes: int = 0
         self._pending_device: dict[str, Any] | None = None
 
     def _checkout_conn(self, host: str, timeout: int = 60) -> http.client.HTTPSConnection:
@@ -292,7 +300,7 @@ class GoogleDriveStorageBackend:
             pass
 
     def is_connected(self) -> bool:
-        cfg = self._get_cfg().get("gdrive", {})
+        cfg = self._get_cfg_ro().get("gdrive", {})
         return bool(cfg.get("refresh_token") and cfg.get("folder_id"))
 
     def invalidate_cache(self) -> None:
@@ -307,21 +315,39 @@ class GoogleDriveStorageBackend:
         body: bytes | None = None,
         timeout: int = 30,
     ) -> tuple[int, dict[str, Any]]:
-        req = urllib.request.Request(url, data=body, method=method)
-        if headers:
-            for k, v in headers.items():
-                req.add_header(k, v)
-        try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
-                raw = resp.read().decode("utf-8")
-                return resp.status, json.loads(raw) if raw else {}
-        except urllib.error.HTTPError as err:
-            raw = err.read().decode("utf-8", errors="replace")
+        parts = urllib.parse.urlsplit(url)
+        host = parts.netloc
+        path = parts.path + (f"?{parts.query}" if parts.query else "")
+        req_headers = dict(headers) if headers else {}
+
+        for attempt in range(2):
+            conn = self._checkout_conn(host, timeout=timeout)
             try:
-                parsed = json.loads(raw) if raw else {"error": raw}
-            except json.JSONDecodeError:
-                parsed = {"error": raw}
-            return err.code, parsed
+                conn.request(method, path, body=body, headers=req_headers)
+                resp = conn.getresponse()
+                raw_bytes = resp.read()
+                status = resp.status
+                will_close = resp.will_close
+                if not will_close:
+                    self._checkin_conn(host, conn)
+                else:
+                    conn.close()
+                raw = raw_bytes.decode("utf-8", errors="replace")
+                if not raw:
+                    return status, {}
+                try:
+                    return status, json.loads(raw)
+                except json.JSONDecodeError:
+                    return status, {"error": raw}
+            except (http.client.HTTPException, OSError):
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                if attempt == 0:
+                    continue
+                raise
+        return 500, {"error": "HTTP request failed"}
 
     def _form_post(self, url: str, params: dict[str, str]) -> tuple[int, dict[str, Any]]:
         encoded = urllib.parse.urlencode(params).encode("utf-8")
@@ -458,9 +484,16 @@ class GoogleDriveStorageBackend:
         self.invalidate_cache()
         with self._cache_lock:
             self._thumb_cache.clear()
+            self._thumb_cache_bytes = 0
             self._thumb_links.clear()
 
     def _get_access_token(self) -> str:
+        ro_gd = self._get_cfg_ro().get("gdrive", {})
+        ro_token = ro_gd.get("access_token", "")
+        ro_expiry = float(ro_gd.get("token_expiry", 0))
+        if ro_token and time.time() < ro_expiry - 60:
+            return ro_token
+
         with self._token_lock:
             cfg = self._get_cfg()
             gd = cfg.get("gdrive", {})
@@ -603,6 +636,7 @@ class GoogleDriveStorageBackend:
         self.invalidate_cache()
         with self._cache_lock:
             self._thumb_cache.clear()
+            self._thumb_cache_bytes = 0
             self._thumb_links.clear()
         return {
             "folder_id": folder_id,
@@ -621,10 +655,10 @@ class GoogleDriveStorageBackend:
 
     def list_items(self) -> list[dict[str, Any]]:
         with self._cache_lock:
-            if time.time() - self._items_cache_ts < 10.0 and self._items_cache_ts > 0:
+            if time.time() - self._items_cache_ts < 45.0 and self._items_cache_ts > 0:
                 return list(self._items_cache)
 
-        cfg = self._get_cfg()
+        cfg = self._get_cfg_ro()
         folder_id = cfg.get("gdrive", {}).get("folder_id")
         if not folder_id:
             return []
@@ -918,8 +952,16 @@ class GoogleDriveStorageBackend:
                 conn.close()
             return 416, {"Content-Range": cr, "Accept-Ranges": "bytes", "Content-Length": "0"}, iter(())
 
+        raw_ct = (resp.getheader("Content-Type") or "").split(";")[0].strip().lower()
+        if not raw_ct or raw_ct in ("application/octet-stream", "binary/octet-stream") or not (
+            raw_ct.startswith("video/") or raw_ct.startswith("image/")
+        ):
+            resolved_ct = item["mime_type"]
+        else:
+            resolved_ct = resp.getheader("Content-Type") or item["mime_type"]
+
         out_headers: dict[str, str] = {
-            "Content-Type": resp.getheader("Content-Type") or item["mime_type"],
+            "Content-Type": resolved_ct,
             "Accept-Ranges": "bytes",
             "ETag": f'"{item_id}"',
             "Last-Modified": formatdate(item["mtime"], usegmt=True),
@@ -927,6 +969,8 @@ class GoogleDriveStorageBackend:
         }
         if resp.getheader("Content-Length"):
             out_headers["Content-Length"] = resp.getheader("Content-Length") or str(item["size"])
+        elif resp.status == 200 and item.get("size"):
+            out_headers["Content-Length"] = str(item["size"])
         if resp.getheader("Content-Range"):
             out_headers["Content-Range"] = resp.getheader("Content-Range") or ""
 
@@ -987,15 +1031,66 @@ class GoogleDriveStorageBackend:
         token = self._get_access_token() if needs_auth else None
 
         def _fetch(with_auth: bool) -> tuple[bytes, str] | None:
-            req = urllib.request.Request(url)
-            if with_auth and token:
-                req.add_header("Authorization", f"Bearer {token}")
-            with urllib.request.urlopen(req, timeout=15) as resp:
+            curr_url = url
+            for _ in range(4):
+                parts = urllib.parse.urlsplit(curr_url)
+                if parts.scheme != "https" or not parts.netloc:
+                    return None
+                curr_host = parts.netloc
+                curr_path = parts.path + (f"?{parts.query}" if parts.query else "")
+                headers: dict[str, str] = {}
+                if with_auth and token and (
+                    curr_host.endswith(".googleusercontent.com")
+                    or curr_host.endswith(".googleapis.com")
+                    or curr_host.endswith(".google.com")
+                    or curr_host in ("googleusercontent.com", "googleapis.com", "google.com")
+                ):
+                    headers["Authorization"] = f"Bearer {token}"
+
+                conn = None
+                resp = None
+                for attempt in range(2):
+                    conn = self._checkout_conn(curr_host, timeout=15)
+                    try:
+                        conn.request("GET", curr_path, headers=headers)
+                        resp = conn.getresponse()
+                        break
+                    except (http.client.HTTPException, OSError):
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
+                        conn = None
+                        if attempt == 1:
+                            return None
+                if resp is None or conn is None:
+                    return None
+
+                if resp.status in (301, 302, 303, 307, 308):
+                    loc = resp.getheader("Location")
+                    resp.read()
+                    if not resp.will_close:
+                        self._checkin_conn(curr_host, conn)
+                    else:
+                        conn.close()
+                    if not loc:
+                        return None
+                    curr_url = urllib.parse.urljoin(curr_url, loc)
+                    continue
+
                 data = resp.read()
+                status = resp.status
                 mime = resp.getheader("Content-Type") or "image/jpeg"
-                if not data:
+                if not resp.will_close:
+                    self._checkin_conn(curr_host, conn)
+                else:
+                    conn.close()
+                if status in (400, 401, 403):
+                    raise urllib.error.HTTPError(curr_url, status, "HTTP error", None, None)  # type: ignore[arg-type]
+                if status != 200 or not data:
                     return None
                 return data, mime
+            return None
 
         try:
             return _fetch(with_auth=needs_auth)
@@ -1040,12 +1135,18 @@ class GoogleDriveStorageBackend:
             return None
 
         data, mime = result
-        if req_size <= 600:
+        max_thumb_cache_bytes = 16 * 1024 * 1024
+        if len(data) <= 4 * 1024 * 1024:
             with self._cache_lock:
+                old = self._thumb_cache.pop(cache_key, None)
+                if old is not None:
+                    self._thumb_cache_bytes -= len(old[0])
                 self._thumb_cache[cache_key] = (data, mime)
+                self._thumb_cache_bytes += len(data)
                 self._thumb_cache.move_to_end(cache_key)
-                while len(self._thumb_cache) > 120:
-                    self._thumb_cache.popitem(last=False)
+                while len(self._thumb_cache) > 120 or self._thumb_cache_bytes > max_thumb_cache_bytes:
+                    _, (evicted_data, _) = self._thumb_cache.popitem(last=False)
+                    self._thumb_cache_bytes -= len(evicted_data)
         return data, mime
 
     def delete(self, item_id: str) -> bool:
@@ -1068,6 +1169,8 @@ class GoogleDriveStorageBackend:
                 self._thumb_links.pop(item_id, None)
                 stale_keys = [k for k in self._thumb_cache if k == item_id or k.startswith(f"{item_id}:")]
                 for k in stale_keys:
-                    self._thumb_cache.pop(k, None)
+                    evicted = self._thumb_cache.pop(k, None)
+                    if evicted is not None:
+                        self._thumb_cache_bytes -= len(evicted[0])
             return True
         return False

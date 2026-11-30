@@ -1,5 +1,27 @@
+import CoreImage
 import SwiftUI
 import UIKit
+
+private enum QRCodeRenderer {
+    private static let context = CIContext()
+
+    static func makeImage(from string: String) -> UIImage? {
+        let trimmed = string.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let data = trimmed.data(using: .utf8),
+              let filter = CIFilter(name: "CIQRCodeGenerator") else {
+            return nil
+        }
+        filter.setValue(data, forKey: "inputMessage")
+        filter.setValue("M", forKey: "inputCorrectionLevel")
+        guard let output = filter.outputImage else { return nil }
+        let scaled = output.transformed(by: CGAffineTransform(scaleX: 10, y: 10))
+        guard let cgImage = context.createCGImage(scaled, from: scaled.extent) else {
+            return nil
+        }
+        return UIImage(cgImage: cgImage)
+    }
+}
 
 private enum SettingsFocus: Hashable {
     case serverField
@@ -22,6 +44,9 @@ struct SlideshowView: View {
     @State private var now = Date()
     @State private var showRemoteHint = false
     @State private var hintTask: Task<Void, Never>?
+    @State private var settingsAutoCloseTask: Task<Void, Never>?
+    @State private var isEditingServerField = false
+    @State private var settingsQRImage: UIImage?
     @FocusState private var focusedSetting: SettingsFocus?
 
     private let clockTimer = Timer.publish(every: 10, on: .main, in: .common).autoconnect()
@@ -128,6 +153,7 @@ struct SlideshowView: View {
         .onDisappear {
             UIApplication.shared.isIdleTimerDisabled = false
             hintTask?.cancel()
+            cancelSettingsAutoCloseTimer()
             client.stop()
         }
         .onChange(of: scenePhase) { phase in
@@ -138,11 +164,37 @@ struct SlideshowView: View {
                 flashRemoteHint()
             case .inactive, .background:
                 UIApplication.shared.isIdleTimerDisabled = false
+                cancelSettingsAutoCloseTimer()
                 client.stop()
             @unknown default:
                 break
             }
         }
+        .onChange(of: showOverlay) { open in
+            if !open {
+                cancelSettingsAutoCloseTimer()
+                isEditingServerField = false
+            }
+        }
+    }
+
+    private func resetSettingsAutoCloseTimer() {
+        settingsAutoCloseTask?.cancel()
+        guard showOverlay, !isEditingServerField else { return }
+        settingsAutoCloseTask = Task {
+            try? await Task.sleep(nanoseconds: 10_000_000_000)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                if showOverlay && !isEditingServerField {
+                    showOverlay = false
+                }
+            }
+        }
+    }
+
+    private func cancelSettingsAutoCloseTimer() {
+        settingsAutoCloseTask?.cancel()
+        settingsAutoCloseTask = nil
     }
 
     private func flashRemoteHint() {
@@ -230,65 +282,94 @@ struct SlideshowView: View {
             Color.black.opacity(0.76)
                 .ignoresSafeArea()
 
-            VStack(spacing: 22) {
-                Text("Apple TV Souvenirs — Réglages")
-                    .font(.title2.bold())
+            HStack(alignment: .center, spacing: 36) {
+                VStack(spacing: 22) {
+                    Text("Apple TV Souvenirs — Réglages")
+                        .font(.title2.bold())
 
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("Adresse du serveur Home Assistant")
-                        .font(.headline)
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Adresse du serveur Home Assistant")
+                            .font(.headline)
+                            .foregroundColor(.secondary)
+                        TextField("http://homeassistant.local:8090", text: $serverInput)
+                            .frame(width: 680)
+                            .focused($focusedSetting, equals: .serverField)
+                    }
+
+                    HStack(spacing: 16) {
+                        Button(client.effectiveLayoutMode == "single" ? "Mode : Solo" : "Mode : Mosaïque") {
+                            client.toggleLayoutMode()
+                            resetSettingsAutoCloseTimer()
+                        }
+                        .focused($focusedSetting, equals: .layout)
+
+                        Button(client.effectiveMuted ? "Son : Muet" : "Son : Activé") {
+                            client.toggleMute()
+                            resetSettingsAutoCloseTimer()
+                        }
+                        .focused($focusedSetting, equals: .mute)
+
+                        Button(client.isPaused ? "Reprendre" : "Pause") {
+                            client.togglePause()
+                            resetSettingsAutoCloseTimer()
+                        }
+                        .focused($focusedSetting, equals: .pause)
+
+                        Button("↻ Actualiser Drive") {
+                            client.refreshLibraryNow()
+                            showOverlay = false
+                        }
+                        .focused($focusedSetting, equals: .refreshDrive)
+                    }
+
+                    HStack(spacing: 18) {
+                        Button("Enregistrer & Reconnecter") {
+                            client.serverURL = serverInput
+                            showOverlay = false
+                            client.reconnect()
+                        }
+                        .focused($focusedSetting, equals: .save)
+
+                        Button("Suivant ⏭") {
+                            showOverlay = false
+                            client.showStep(1)
+                        }
+                        .focused($focusedSetting, equals: .next)
+
+                        Button("Fermer") {
+                            showOverlay = false
+                        }
+                        .focused($focusedSetting, equals: .close)
+                    }
+
+                    Text("Clic central = Réglages • Gauche/Droite = Précédent/Suivant • Play/Pause = Pause • Menu/Retour = Quitter l'app")
+                        .font(.footnote)
                         .foregroundColor(.secondary)
-                    TextField("http://homeassistant.local:8090", text: $serverInput)
-                        .frame(width: 760)
-                        .focused($focusedSetting, equals: .serverField)
+                        .multilineTextAlignment(.center)
                 }
 
-                HStack(spacing: 16) {
-                    Button(client.effectiveLayoutMode == "single" ? "Mode : Solo" : "Mode : Mosaïque") {
-                        client.toggleLayoutMode()
+                VStack(spacing: 12) {
+                    if let qr = settingsQRImage {
+                        Image(uiImage: qr)
+                            .interpolation(.none)
+                            .resizable()
+                            .scaledToFit()
+                            .frame(width: 210, height: 210)
+                            .padding(14)
+                            .background(Color.white, in: RoundedRectangle(cornerRadius: 16))
                     }
-                    .focused($focusedSetting, equals: .layout)
-
-                    Button(client.effectiveMuted ? "Son : Muet" : "Son : Activé") {
-                        client.toggleMute()
-                    }
-                    .focused($focusedSetting, equals: .mute)
-
-                    Button(client.isPaused ? "Reprendre" : "Pause") {
-                        client.togglePause()
-                    }
-                    .focused($focusedSetting, equals: .pause)
-
-                    Button("↻ Actualiser Drive") {
-                        client.refreshLibraryNow()
-                        showOverlay = false
-                    }
-                    .focused($focusedSetting, equals: .refreshDrive)
+                    Text("Ajouter des médias")
+                        .font(.headline)
+                    Text("Scannez sur le même Wi-Fi")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                    Text(client.shareWebURL)
+                        .font(.caption2.monospaced())
+                        .foregroundColor(.secondary)
+                        .lineLimit(2)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 250)
                 }
-
-                HStack(spacing: 18) {
-                    Button("Enregistrer & Reconnecter") {
-                        client.serverURL = serverInput
-                        showOverlay = false
-                        client.reconnect()
-                    }
-                    .focused($focusedSetting, equals: .save)
-
-                    Button("Suivant ⏭") {
-                        showOverlay = false
-                        client.showStep(1)
-                    }
-                    .focused($focusedSetting, equals: .next)
-
-                    Button("Fermer") {
-                        showOverlay = false
-                    }
-                    .focused($focusedSetting, equals: .close)
-                }
-
-                Text("Clic central = Réglages • Gauche/Droite = Précédent/Suivant • Play/Pause = Pause • Menu/Retour = Quitter l'app")
-                    .font(.footnote)
-                    .foregroundColor(.secondary)
             }
             .padding(40)
             .background(Color(red: 0.09, green: 0.12, blue: 0.18), in: RoundedRectangle(cornerRadius: 24))
@@ -298,9 +379,31 @@ struct SlideshowView: View {
             )
         }
         .onAppear {
+            settingsQRImage = QRCodeRenderer.makeImage(from: client.shareWebURL)
+            resetSettingsAutoCloseTimer()
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
                 focusedSetting = client.activeSlide == nil ? .save : .close
             }
+        }
+        .onDisappear {
+            cancelSettingsAutoCloseTimer()
+        }
+        .onChange(of: focusedSetting) { _ in
+            resetSettingsAutoCloseTimer()
+        }
+        .onChange(of: serverInput) { _ in
+            resetSettingsAutoCloseTimer()
+        }
+        .onChange(of: client.shareWebURL) { newURL in
+            settingsQRImage = QRCodeRenderer.makeImage(from: newURL)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UITextField.textDidBeginEditingNotification)) { _ in
+            isEditingServerField = true
+            cancelSettingsAutoCloseTimer()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UITextField.textDidEndEditingNotification)) { _ in
+            isEditingServerField = false
+            resetSettingsAutoCloseTimer()
         }
         .onExitCommand {
             showOverlay = false
@@ -432,6 +535,7 @@ private struct SlideCanvasView: View {
                 item: item,
                 videoURL: videoURL,
                 thumbURL: client.thumbURL(for: item),
+                directDriveToken: client.activeDirectDriveToken,
                 slideId: slide.id,
                 isHero: isHero,
                 isMuted: client.effectiveMuted,
@@ -443,6 +547,12 @@ private struct SlideCanvasView: View {
                 },
                 onVideoTransitionPoint: { sid in
                     client.videoReachedTransitionPoint(slideId: sid)
+                },
+                onVideoHeartbeat: { sid in
+                    client.notifyVideoHeartbeat(slideId: sid)
+                },
+                onVideoFailed: { sid in
+                    client.notifyVideoFailed(slideId: sid)
                 }
             )
             .id("video-\(item.id)")

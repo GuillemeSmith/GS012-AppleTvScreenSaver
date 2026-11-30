@@ -564,6 +564,20 @@
         const slideStartedAt = Date.now();
         const remainingMinMs = () => slideStartedAt + durMs - Date.now();
         const photoTileSlots = [];
+        let lastVideoTime = -1;
+        let lastHeartbeatMs = 0;
+
+        const armVideoWatchdog = (timeoutMs) => {
+          if (safetyTimer) {
+            clearTimeout(safetyTimer);
+            safetyTimer = null;
+          }
+          safetyTimer = setTimeout(() => {
+            videoEnded = true;
+            minElapsed = true;
+            maybeAdvance();
+          }, timeoutMs);
+        };
 
         const maybeAdvance = () => {
           if (minElapsed && videoEnded) {
@@ -606,6 +620,7 @@
               // Loop short videos until the minimum slide duration is reached
               if (!transitionStarted && remainingMinMs() > 150) {
                 try {
+                  lastVideoTime = -1;
                   vid.currentTime = 0;
                   vid.play().catch(() => {});
                   return;
@@ -615,6 +630,14 @@
               maybeAdvance();
             };
             vid.ontimeupdate = () => {
+              if (isFinite(vid.currentTime) && vid.currentTime > lastVideoTime + 0.05) {
+                lastVideoTime = vid.currentTime;
+                const nowMs = Date.now();
+                if (nowMs - lastHeartbeatMs >= 5000) {
+                  lastHeartbeatMs = nowMs;
+                  armVideoWatchdog(25000);
+                }
+              }
               // Start the crossfade slightly before the end of the video
               if (transitionStarted || !isFinite(vid.duration) || vid.duration <= 0) return;
               if (vid.currentTime >= vid.duration - 1.1 && remainingMinMs() <= 1100) {
@@ -711,11 +734,7 @@
         }, durMs);
 
         if (activeVideo) {
-          safetyTimer = setTimeout(() => {
-            videoEnded = true;
-            minElapsed = true;
-            maybeAdvance();
-          }, 90000);
+          armVideoWatchdog(35000);
         }
 
         nextLayer.classList.add("active");
@@ -887,7 +906,7 @@
 
       bumpIdle();
       setInterval(updateClock, 10000);
-      setInterval(() => syncFromServer(false), 15000);
+      setInterval(() => syncFromServer(false), 60000);
       syncFromServer(true);
     })();
   </script>

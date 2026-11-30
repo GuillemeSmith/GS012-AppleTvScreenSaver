@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import copy
 from email.utils import formatdate
 import hashlib
 import hmac
@@ -55,26 +56,43 @@ def is_local_network_ip(ip_str: str) -> bool:
     return bool(addr.is_private or addr.is_loopback or addr.is_link_local)
 
 
+_LAN_IP_LOCK = threading.Lock()
+_LAN_IP_CACHE: tuple[str, float] = ("", 0.0)
+
+
 def detect_lan_ip() -> str:
-    """Best-effort detection of the host's primary Wi-Fi / LAN IPv4 address."""
+    """Best-effort detection of the host's primary Wi-Fi / LAN IPv4 address (cached 60s)."""
+    global _LAN_IP_CACHE
+    now = time.monotonic()
+    with _LAN_IP_LOCK:
+        cached_ip, cached_ts = _LAN_IP_CACHE
+        if cached_ip and now - cached_ts < 60.0:
+            return cached_ip
+
+    detected = "127.0.0.1"
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
             s.settimeout(0.5)
             s.connect(("192.0.2.1", 80))
             ip = s.getsockname()[0]
             if ip and not ip.startswith("127."):
-                return ip
+                detected = ip
     except OSError:
         pass
-    try:
-        hostname = socket.gethostname()
-        for info in socket.getaddrinfo(hostname, None, socket.AF_INET):
-            ip = info[4][0]
-            if ip and not ip.startswith("127."):
-                return ip
-    except OSError:
-        pass
-    return "127.0.0.1"
+    if detected == "127.0.0.1":
+        try:
+            hostname = socket.gethostname()
+            for info in socket.getaddrinfo(hostname, None, socket.AF_INET):
+                ip = info[4][0]
+                if ip and not ip.startswith("127."):
+                    detected = ip
+                    break
+        except OSError:
+            pass
+
+    with _LAN_IP_LOCK:
+        _LAN_IP_CACHE = (detected, time.monotonic())
+    return detected
 
 
 def hash_pin(pin: str, salt: str) -> str:
@@ -177,11 +195,15 @@ class ConfigManager:
 
     def get(self) -> dict[str, Any]:
         with self._lock:
-            return json.loads(json.dumps(self._config))
+            return copy.deepcopy(self._config)
+
+    def get_readonly(self) -> dict[str, Any]:
+        with self._lock:
+            return self._config
 
     def save(self, new_cfg: dict[str, Any]) -> None:
         with self._lock:
-            self._config = json.loads(json.dumps(new_cfg))
+            self._config = copy.deepcopy(new_cfg)
             self._write_atomic(self._config)
 
 
@@ -220,7 +242,7 @@ class PinAuthManager:
             self._failures.pop(key, None)
 
     def verify_pin(self, pin: str) -> bool:
-        cfg = self._cfg.get()
+        cfg = self._cfg.get_readonly()
         candidate = hash_pin(pin or "", cfg["pin_salt"])
         return hmac.compare_digest(candidate, cfg["pin_hash"])
 
@@ -234,7 +256,7 @@ class PinAuthManager:
         self._cfg.save(cfg)
 
     def create_session_token(self) -> str:
-        cfg = self._cfg.get()
+        cfg = self._cfg.get_readonly()
         exp = int(time.time()) + SESSION_TTL_SEC
         secret = cfg["session_secret"].encode("utf-8")
         sig = hmac.new(secret, str(exp).encode("ascii"), hashlib.sha256).hexdigest()
@@ -250,7 +272,7 @@ class PinAuthManager:
             return False
         if exp < int(time.time()):
             return False
-        cfg = self._cfg.get()
+        cfg = self._cfg.get_readonly()
         secret = cfg["session_secret"].encode("utf-8")
         expected = hmac.new(secret, exp_str.encode("ascii"), hashlib.sha256).hexdigest()
         return hmac.compare_digest(sig, expected)
@@ -291,7 +313,11 @@ class AppContext:
         self.config_mgr = config_mgr
         self.port = port
         self.auth = PinAuthManager(config_mgr)
-        self.gdrive_backend = GoogleDriveStorageBackend(config_mgr.get, config_mgr.save)
+        self.gdrive_backend = GoogleDriveStorageBackend(
+            config_mgr.get,
+            config_mgr.save,
+            config_readonly_getter=config_mgr.get_readonly,
+        )
 
     def active_backend(self) -> GoogleDriveStorageBackend:
         return self.gdrive_backend
@@ -309,10 +335,15 @@ class MediaHTTPServer(ThreadingHTTPServer):
 class LANOnlyMediaHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     disable_nagle_algorithm = True
+    timeout = 30
     server: MediaHTTPServer
 
     def log_message(self, format: str, *args: Any) -> None:
-        # Keep logs concise and ignore noisy static/probe requests
+        # Suppress routine 200 polling/thumbnail/static logs to keep Raspberry Pi CPU/log I/O near zero
+        if len(args) >= 2 and str(args[1]) in ("200", "304"):
+            req = str(args[0])
+            if req.startswith(("GET /api/status", "GET /api/media", "GET /api/thumb/", "GET /static/")):
+                return
         sys.stderr.write(f"[{self.client_address[0]}] {format % args}\n")
 
     def _ctx(self) -> AppContext:
@@ -384,7 +415,7 @@ class LANOnlyMediaHandler(BaseHTTPRequestHandler):
 
     def _require_read_auth_if_enabled(self, webdav: bool = False) -> bool:
         ctx = self._ctx()
-        cfg = ctx.config_mgr.get()
+        cfg = ctx.config_mgr.get_readonly()
         if not cfg.get("require_pin_for_read", False):
             return True
         if ctx.auth.is_request_authenticated(self.headers, self.client_address[0], allow_basic=webdav):
@@ -493,7 +524,7 @@ class LANOnlyMediaHandler(BaseHTTPRequestHandler):
 
     def _build_status_payload(self) -> dict[str, Any]:
         ctx = self._ctx()
-        cfg = ctx.config_mgr.get()
+        cfg = ctx.config_mgr.get_readonly()
         lan_ip = detect_lan_ip()
         host_header = self.headers.get("Host")
         if host_header and not host_header.startswith("127.") and not host_header.startswith("localhost"):
@@ -794,7 +825,7 @@ class LANOnlyMediaHandler(BaseHTTPRequestHandler):
         if path == "/api/settings":
             if not self._require_write_auth():
                 return
-            cfg = ctx.config_mgr.get()
+            cfg = ctx.config_mgr.get_readonly()
             gd = cfg.get("gdrive", {})
             is_connected = ctx.gdrive_backend.is_connected()
             folder_id = str(gd.get("folder_id") or "") if is_connected else ""
@@ -873,6 +904,7 @@ class LANOnlyMediaHandler(BaseHTTPRequestHandler):
                 self._send_bytes(HTTPStatus.NOT_FOUND, b"Not found", "text/plain", head_only=head_only)
                 return
             raw_name = path[len("/webdav/") :] if path.startswith("/webdav/") else path.lstrip("/")
+            item = backend.get_by_name(urllib.parse.unquote(raw_name))
             if item:
                 if not self._require_read_auth_if_enabled(webdav=True):
                     return
@@ -1011,7 +1043,7 @@ class LANOnlyMediaHandler(BaseHTTPRequestHandler):
                 return
             try:
                 body = self._read_json_body()
-                cfg = ctx.config_mgr.get()
+                cfg = ctx.config_mgr.get_readonly()
                 gd = cfg.get("gdrive", {})
                 client_id = str(body.get("client_id") or gd.get("client_id") or "").strip()
                 client_secret = str(body.get("client_secret") or gd.get("client_secret") or "").strip()

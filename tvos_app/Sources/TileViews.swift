@@ -421,6 +421,7 @@ struct VideoTileBoxView: View {
     let item: MediaItem
     let videoURL: URL
     let thumbURL: URL?
+    let directDriveToken: String?
     let slideId: UUID
     let isHero: Bool
     let isMuted: Bool
@@ -429,14 +430,19 @@ struct VideoTileBoxView: View {
     let needsOrientationProbe: Bool
     let onOrientationDetected: (CGSize) -> Void
     let onVideoTransitionPoint: (UUID) -> Bool
+    let onVideoHeartbeat: (UUID) -> Void
+    let onVideoFailed: (UUID) -> Void
 
     @State private var posterImage: UIImage?
-    @State private var resolvedVideoURL: URL
+    private let resolvedVideoURL: URL
+    private let resolvedHTTPHeaders: [String: String]
+    private let fallbackVideoURL: URL?
 
     init(
         item: MediaItem,
         videoURL: URL,
         thumbURL: URL?,
+        directDriveToken: String?,
         slideId: UUID,
         isHero: Bool,
         isMuted: Bool,
@@ -444,11 +450,14 @@ struct VideoTileBoxView: View {
         isOutgoing: Bool,
         needsOrientationProbe: Bool,
         onOrientationDetected: @escaping (CGSize) -> Void,
-        onVideoTransitionPoint: @escaping (UUID) -> Bool
+        onVideoTransitionPoint: @escaping (UUID) -> Bool,
+        onVideoHeartbeat: @escaping (UUID) -> Void,
+        onVideoFailed: @escaping (UUID) -> Void
     ) {
         self.item = item
         self.videoURL = videoURL
         self.thumbURL = thumbURL
+        self.directDriveToken = directDriveToken
         self.slideId = slideId
         self.isHero = isHero
         self.isMuted = isMuted
@@ -457,13 +466,28 @@ struct VideoTileBoxView: View {
         self.needsOrientationProbe = needsOrientationProbe
         self.onOrientationDetected = onOrientationDetected
         self.onVideoTransitionPoint = onVideoTransitionPoint
+        self.onVideoHeartbeat = onVideoHeartbeat
+        self.onVideoFailed = onVideoFailed
         _posterImage = State(initialValue: ImageMemoryCache.shared.get("thumb:\(item.id)"))
-        let cachedURL = VideoDiskCache.shared.cachedFileURL(
+        if let cachedURL = VideoDiskCache.shared.cachedFileURL(
             itemId: item.id,
             fileName: item.name,
             expectedSize: item.size
-        )
-        _resolvedVideoURL = State(initialValue: cachedURL ?? videoURL)
+        ) {
+            self.resolvedVideoURL = cachedURL
+            self.resolvedHTTPHeaders = [:]
+            self.fallbackVideoURL = videoURL
+        } else if let token = directDriveToken,
+                  !token.isEmpty,
+                  let directURL = DirectDriveSession.directDriveMediaURL(fileId: item.id) {
+            self.resolvedVideoURL = directURL
+            self.resolvedHTTPHeaders = ["Authorization": "Bearer \(token)"]
+            self.fallbackVideoURL = videoURL
+        } else {
+            self.resolvedVideoURL = videoURL
+            self.resolvedHTTPHeaders = [:]
+            self.fallbackVideoURL = nil
+        }
     }
 
     var body: some View {
@@ -491,6 +515,10 @@ struct VideoTileBoxView: View {
 
                 VideoTileView(
                     url: resolvedVideoURL,
+                    httpHeaders: resolvedHTTPHeaders,
+                    fallbackURL: fallbackVideoURL,
+                    itemId: item.id,
+                    fileName: item.name,
                     slideId: slideId,
                     isHero: isHero,
                     isMuted: isMuted,
@@ -498,7 +526,9 @@ struct VideoTileBoxView: View {
                     isOutgoing: isOutgoing,
                     needsOrientationProbe: needsOrientationProbe,
                     onOrientationDetected: onOrientationDetected,
-                    onVideoTransitionPoint: onVideoTransitionPoint
+                    onVideoTransitionPoint: onVideoTransitionPoint,
+                    onVideoHeartbeat: onVideoHeartbeat,
+                    onVideoFailed: onVideoFailed
                 )
             }
         }
@@ -535,6 +565,10 @@ final class PlayerContainerView: UIView {
 
 struct VideoTileView: UIViewRepresentable {
     let url: URL
+    let httpHeaders: [String: String]
+    let fallbackURL: URL?
+    let itemId: String
+    let fileName: String
     let slideId: UUID
     let isHero: Bool
     let isMuted: Bool
@@ -543,20 +577,29 @@ struct VideoTileView: UIViewRepresentable {
     let needsOrientationProbe: Bool
     let onOrientationDetected: (CGSize) -> Void
     let onVideoTransitionPoint: (UUID) -> Bool
+    let onVideoHeartbeat: (UUID) -> Void
+    let onVideoFailed: (UUID) -> Void
 
     final class Coordinator {
         var player: AVPlayer?
         var endObserver: NSObjectProtocol?
+        var failedToEndObserver: NSObjectProtocol?
+        var stalledObserver: NSObjectProtocol?
         var timeObserver: Any?
         var readyObservation: NSKeyValueObservation?
+        var itemStatusObservation: NSKeyValueObservation?
         var sizeTask: Task<Void, Never>?
         var audioFadeTimer: Timer?
-        var currentURL: URL?
+        var requestedURL: URL?
+        var activeURL: URL?
+        var didFallback = false
         var isPaused = false
         var isOutgoing = false
         var hasFinishedPlaying = false
         var transitionTriggered = false
         var didStartAudioFade = false
+        var lastObservedSeconds: Double = -1
+        var lastHeartbeatAt: Date = .distantPast
 
         func beginAudioFadeOut(player: AVPlayer, duration: TimeInterval) {
             guard !didStartAudioFade else { return }
@@ -579,11 +622,21 @@ struct VideoTileView: UIViewRepresentable {
             sizeTask = nil
             readyObservation?.invalidate()
             readyObservation = nil
+            itemStatusObservation?.invalidate()
+            itemStatusObservation = nil
             audioFadeTimer?.invalidate()
             audioFadeTimer = nil
             if let obs = endObserver {
                 NotificationCenter.default.removeObserver(obs)
                 endObserver = nil
+            }
+            if let obs = failedToEndObserver {
+                NotificationCenter.default.removeObserver(obs)
+                failedToEndObserver = nil
+            }
+            if let obs = stalledObserver {
+                NotificationCenter.default.removeObserver(obs)
+                stalledObserver = nil
             }
             if let token = timeObserver {
                 player?.removeTimeObserver(token)
@@ -592,9 +645,11 @@ struct VideoTileView: UIViewRepresentable {
             player?.pause()
             player?.replaceCurrentItem(with: nil)
             player = nil
-            currentURL = nil
+            activeURL = nil
             transitionTriggered = false
             didStartAudioFade = false
+            lastObservedSeconds = -1
+            lastHeartbeatAt = .distantPast
         }
     }
 
@@ -604,17 +659,21 @@ struct VideoTileView: UIViewRepresentable {
 
     func makeUIView(context: Context) -> PlayerContainerView {
         let view = PlayerContainerView()
-        setupPlayer(in: view, context: context)
+        context.coordinator.requestedURL = url
+        context.coordinator.didFallback = false
+        setupPlayer(url: url, headers: httpHeaders, in: view, coordinator: context.coordinator)
         return view
     }
 
     func updateUIView(_ uiView: PlayerContainerView, context: Context) {
         context.coordinator.isPaused = isPaused
         context.coordinator.isOutgoing = isOutgoing
-        if context.coordinator.currentURL != url {
+        if context.coordinator.requestedURL != url {
             context.coordinator.cleanup()
+            context.coordinator.requestedURL = url
+            context.coordinator.didFallback = false
             uiView.alpha = 0
-            setupPlayer(in: uiView, context: context)
+            setupPlayer(url: url, headers: httpHeaders, in: uiView, coordinator: context.coordinator)
         }
         uiView.playerLayer.videoGravity = isHero ? .resizeAspect : .resizeAspectFill
         if let player = context.coordinator.player {
@@ -623,8 +682,10 @@ struct VideoTileView: UIViewRepresentable {
                 context.coordinator.beginAudioFadeOut(player: player, duration: SlideTiming.fadeSec)
             }
             if isPaused {
-                player.pause()
-            } else if !isOutgoing && !context.coordinator.hasFinishedPlaying && player.timeControlStatus != .playing {
+                if player.timeControlStatus != .paused {
+                    player.pause()
+                }
+            } else if !isOutgoing && !context.coordinator.hasFinishedPlaying && player.timeControlStatus == .paused {
                 player.play()
             }
         }
@@ -632,34 +693,73 @@ struct VideoTileView: UIViewRepresentable {
 
     static func dismantleUIView(_ uiView: PlayerContainerView, coordinator: Coordinator) {
         coordinator.cleanup()
+        coordinator.requestedURL = nil
         uiView.playerLayer.player = nil
     }
 
-    private func setupPlayer(in view: PlayerContainerView, context: Context) {
-        let asset = AVURLAsset(url: url)
+    private func handlePlaybackFailure(in view: PlayerContainerView, coordinator coord: Coordinator) {
+        guard !coord.isOutgoing, !coord.transitionTriggered else { return }
+
+        if !coord.didFallback, let fb = fallbackURL, fb != coord.activeURL {
+            let failedLocalURL = coord.activeURL
+            coord.didFallback = true
+            if failedLocalURL?.isFileURL == true {
+                let id = itemId
+                let name = fileName
+                Task.detached(priority: .utility) {
+                    await VideoDiskCache.shared.removeCachedFile(itemId: id, fileName: name)
+                }
+            }
+            coord.cleanup()
+            coord.requestedURL = url
+            coord.didFallback = true
+            view.alpha = 0
+            setupPlayer(url: fb, headers: [:], in: view, coordinator: coord)
+            return
+        }
+
+        coord.hasFinishedPlaying = true
+        coord.transitionTriggered = true
+        onVideoFailed(slideId)
+    }
+
+    private func setupPlayer(
+        url targetURL: URL,
+        headers: [String: String],
+        in view: PlayerContainerView,
+        coordinator coord: Coordinator
+    ) {
+        let asset: AVURLAsset
+        if !targetURL.isFileURL && !headers.isEmpty {
+            asset = AVURLAsset(url: targetURL, options: ["AVURLAssetHTTPHeaderFieldsKey": headers])
+        } else {
+            asset = AVURLAsset(url: targetURL)
+        }
         let playerItem = AVPlayerItem(asset: asset)
         let player = AVPlayer(playerItem: playerItem)
         player.isMuted = isMuted
-        if url.isFileURL {
+        if targetURL.isFileURL {
             player.automaticallyWaitsToMinimizeStalling = false
             playerItem.preferredForwardBufferDuration = 0
         } else {
             player.automaticallyWaitsToMinimizeStalling = true
-            playerItem.preferredForwardBufferDuration = 4.0
+            playerItem.preferredForwardBufferDuration = 6.0
         }
 
         view.playerLayer.player = player
         view.playerLayer.videoGravity = isHero ? .resizeAspect : .resizeAspectFill
 
-        context.coordinator.isPaused = isPaused
-        context.coordinator.isOutgoing = isOutgoing
-        context.coordinator.hasFinishedPlaying = false
-        context.coordinator.transitionTriggered = false
-        context.coordinator.didStartAudioFade = false
-        context.coordinator.currentURL = url
-        context.coordinator.player = player
+        coord.isPaused = isPaused
+        coord.isOutgoing = isOutgoing
+        coord.hasFinishedPlaying = false
+        coord.transitionTriggered = false
+        coord.didStartAudioFade = false
+        coord.activeURL = targetURL
+        coord.lastObservedSeconds = -1
+        coord.lastHeartbeatAt = .distantPast
+        coord.player = player
 
-        context.coordinator.readyObservation = view.playerLayer.observe(\.isReadyForDisplay, options: [.initial, .new]) { layer, _ in
+        coord.readyObservation = view.playerLayer.observe(\.isReadyForDisplay, options: [.initial, .new]) { layer, _ in
             guard layer.isReadyForDisplay else { return }
             DispatchQueue.main.async {
                 UIView.animate(withDuration: 0.35) {
@@ -668,19 +768,56 @@ struct VideoTileView: UIViewRepresentable {
             }
         }
 
-        let coord = context.coordinator
+        coord.itemStatusObservation = playerItem.observe(\.status, options: [.new]) { item, _ in
+            if item.status == .failed {
+                DispatchQueue.main.async {
+                    handlePlaybackFailure(in: view, coordinator: coord)
+                }
+            }
+        }
+
+        coord.failedToEndObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemFailedToPlayToEndTime,
+            object: playerItem,
+            queue: .main
+        ) { _ in
+            handlePlaybackFailure(in: view, coordinator: coord)
+        }
+
+        coord.stalledObserver = NotificationCenter.default.addObserver(
+            forName: .AVPlayerItemPlaybackStalled,
+            object: playerItem,
+            queue: .main
+        ) { [weak player] _ in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
+                guard let player, !coord.isPaused, !coord.isOutgoing, !coord.hasFinishedPlaying else { return }
+                if player.timeControlStatus != .playing {
+                    player.play()
+                }
+            }
+        }
+
         let currentSlideId = slideId
         let transitionHandler = onVideoTransitionPoint
+        let heartbeatHandler = onVideoHeartbeat
         let leadSec = SlideTiming.videoLeadSec
 
         // Start the next mosaic's crossfade shortly BEFORE the video ends (if the minimum
         // slide duration is already reached) so the transition finishes as the video ends.
-        context.coordinator.timeObserver = player.addPeriodicTimeObserver(
+        coord.timeObserver = player.addPeriodicTimeObserver(
             forInterval: CMTime(seconds: 0.1, preferredTimescale: 600),
             queue: .main
         ) { [weak player] time in
             guard let player, let item = player.currentItem else { return }
             guard !coord.isOutgoing, !coord.transitionTriggered, !coord.isPaused else { return }
+            if time.seconds.isFinite && time.seconds > coord.lastObservedSeconds + 0.05 {
+                coord.lastObservedSeconds = time.seconds
+                let now = Date()
+                if now.timeIntervalSince(coord.lastHeartbeatAt) >= 5.0 {
+                    coord.lastHeartbeatAt = now
+                    heartbeatHandler(currentSlideId)
+                }
+            }
             let duration = item.duration.seconds
             guard duration.isFinite, duration > 0 else { return }
             if time.seconds >= duration - leadSec {
@@ -690,7 +827,7 @@ struct VideoTileView: UIViewRepresentable {
             }
         }
 
-        context.coordinator.endObserver = NotificationCenter.default.addObserver(
+        coord.endObserver = NotificationCenter.default.addObserver(
             forName: .AVPlayerItemDidPlayToEndTime,
             object: playerItem,
             queue: .main
@@ -708,6 +845,7 @@ struct VideoTileView: UIViewRepresentable {
             }
             // Minimum slide duration not reached yet: loop the video.
             coord.hasFinishedPlaying = false
+            coord.lastObservedSeconds = -1
             player.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero) { _ in
                 if !coord.isPaused && !coord.isOutgoing {
                     player.play()
@@ -716,7 +854,7 @@ struct VideoTileView: UIViewRepresentable {
         }
 
         if needsOrientationProbe {
-            context.coordinator.sizeTask = Task {
+            coord.sizeTask = Task {
                 if let tracks = try? await asset.loadTracks(withMediaType: .video),
                    let track = tracks.first,
                    let natural = try? await track.load(.naturalSize),

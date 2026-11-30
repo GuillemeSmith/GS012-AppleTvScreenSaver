@@ -19,6 +19,14 @@ final class ServerClient: ObservableObject {
     @Published var localMuteOverride: Bool?
     @Published var storageMode: String = "gdrive"
     @Published private(set) var directDriveToken: String?
+    @Published var lanURL: String?
+
+    var shareWebURL: String {
+        if let lan = lanURL, !lan.isEmpty {
+            return lan
+        }
+        return normalizedBaseURL
+    }
 
     var activeDirectDriveToken: String? {
         storageMode == "gdrive" ? directDriveToken : nil
@@ -117,7 +125,7 @@ final class ServerClient: ObservableObject {
         Task {
             await syncFromServer(forceInitialAdvance: true)
         }
-        syncTimer = Timer.scheduledTimer(withTimeInterval: 15, repeats: true) { [weak self] _ in
+        syncTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 await self?.syncFromServer(forceInitialAdvance: false)
             }
@@ -233,6 +241,9 @@ final class ServerClient: ObservableObject {
 
             if let httpSt = stResp as? HTTPURLResponse, httpSt.statusCode == 200 {
                 if let decoded = try? JSONDecoder().decode(StatusResponse.self, from: stData) {
+                    if let lan = decoded.lan_url, !lan.isEmpty {
+                        lanURL = lan
+                    }
                     storageMode = decoded.storage_mode ?? "local"
                     directDriveToken = decoded.gdrive_direct_token
                     if let ss = decoded.slideshow {
@@ -319,7 +330,7 @@ final class ServerClient: ObservableObject {
             } else if forceInitialAdvance && activeSlide == nil && !items.isEmpty {
                 showStep(1)
             }
-            if !items.isEmpty {
+            if !items.isEmpty && (changed || backgroundVideoWarmTask == nil) {
                 startBackgroundVideoWarmup()
             }
         } catch {
@@ -367,6 +378,22 @@ final class ServerClient: ObservableObject {
         if !isPaused && minElapsed {
             showStep(1)
         }
+    }
+
+    /// Called when video playback fails completely (both primary source and fallback).
+    func notifyVideoFailed(slideId: UUID) {
+        guard activeSlide?.id == slideId else { return }
+        videoEnded = true
+        if !isPaused && (minElapsed || (activeSlide?.tiles.count ?? 0) <= 1) {
+            showStep(1)
+        }
+    }
+
+    /// Called periodically while a video is actively making playback progress so long videos
+    /// are never cut off mid-playback while stalled videos still advance.
+    func notifyVideoHeartbeat(slideId: UUID) {
+        guard activeSlide?.id == slideId, !isPaused, !videoEnded else { return }
+        scheduleVideoWatchdog(for: slideId, timeout: 25)
     }
 
     /// Called by the video tile shortly before the video ends (and again at its very end).
@@ -475,14 +502,15 @@ final class ServerClient: ObservableObject {
                     let isPlayingNow = activeSlide?.tiles.contains(where: { $0.id == item.id }) == true
                     if !isPlayingNow,
                        item.size > 0,
-                       item.size <= 120 * 1024 * 1024,
+                       item.size <= min(150 * 1024 * 1024, VideoDiskCache.maxCachedFileBytes),
                        VideoDiskCache.shared.cachedFileURL(itemId: item.id, fileName: item.name, expectedSize: item.size) == nil,
                        let videoURL = mediaURL(for: item) {
                         Task.detached(priority: .utility) {
                             _ = await VideoDiskCache.shared.prefetch(
                                 item: item,
                                 remoteURL: videoURL,
-                                directDriveToken: token
+                                directDriveToken: token,
+                                allowServerFallback: token == nil
                             )
                         }
                     }
@@ -511,8 +539,15 @@ final class ServerClient: ObservableObject {
 
     private func startBackgroundVideoWarmup() {
         backgroundVideoWarmTask?.cancel()
-        let videos = Array(items.filter { $0.isVideo }.prefix(20))
-        guard !videos.isEmpty else { return }
+        let videos = Array(
+            items
+                .filter { $0.isVideo && $0.size > 0 && $0.size <= VideoDiskCache.maxCachedFileBytes }
+                .prefix(20)
+        )
+        guard !videos.isEmpty else {
+            backgroundVideoWarmTask = nil
+            return
+        }
 
         backgroundVideoWarmTask = Task(priority: .utility) { [weak self] in
             for video in videos {
@@ -533,7 +568,8 @@ final class ServerClient: ObservableObject {
                 _ = await VideoDiskCache.shared.prefetch(
                     item: video,
                     remoteURL: remoteURL,
-                    directDriveToken: token
+                    directDriveToken: token,
+                    allowServerFallback: token == nil
                 )
             }
         }
@@ -546,6 +582,20 @@ final class ServerClient: ObservableObject {
         safetyTimer = nil
     }
 
+    private func scheduleVideoWatchdog(for slideId: UUID, timeout: TimeInterval) {
+        safetyTimer?.invalidate()
+        safetyTimer = Timer.scheduledTimer(withTimeInterval: timeout, repeats: false) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.activeSlide?.id == slideId else { return }
+                self.minElapsed = true
+                self.videoEnded = true
+                if !self.isPaused {
+                    self.showStep(1)
+                }
+            }
+        }
+    }
+
     private func armTimers(for slide: SlideDescriptor) {
         clearSlideTimers()
         minElapsed = false
@@ -554,16 +604,7 @@ final class ServerClient: ObservableObject {
         schedulePhotoTickTimer(for: slide)
 
         if slide.hasVideo {
-            safetyTimer = Timer.scheduledTimer(withTimeInterval: 90, repeats: false) { [weak self] _ in
-                Task { @MainActor [weak self] in
-                    guard let self, self.activeSlide?.id == slide.id else { return }
-                    self.minElapsed = true
-                    self.videoEnded = true
-                    if !self.isPaused {
-                        self.showStep(1)
-                    }
-                }
-            }
+            scheduleVideoWatchdog(for: slide.id, timeout: 35)
         }
     }
 

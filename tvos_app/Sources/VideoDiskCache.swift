@@ -10,12 +10,14 @@ final class DirectDriveSession: NSObject, URLSessionTaskDelegate {
         return URLSession(configuration: config, delegate: self, delegateQueue: nil)
     }()
 
-    static func directDriveMediaRequest(fileId: String, token: String, timeout: TimeInterval = 60) -> URLRequest? {
-        guard !fileId.isEmpty, !token.isEmpty else { return nil }
+    static func directDriveMediaURL(fileId: String) -> URL? {
+        guard !fileId.isEmpty else { return nil }
         let encodedId = fileId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? fileId
-        guard let url = URL(string: "https://www.googleapis.com/drive/v3/files/\(encodedId)?alt=media&supportsAllDrives=true") else {
-            return nil
-        }
+        return URL(string: "https://www.googleapis.com/drive/v3/files/\(encodedId)?alt=media&supportsAllDrives=true")
+    }
+
+    static func directDriveMediaRequest(fileId: String, token: String, timeout: TimeInterval = 60) -> URLRequest? {
+        guard !token.isEmpty, let url = directDriveMediaURL(fileId: fileId) else { return nil }
         var req = URLRequest(url: url)
         req.timeoutInterval = timeout
         req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
@@ -39,6 +41,7 @@ final class DirectDriveSession: NSObject, URLSessionTaskDelegate {
 
 actor VideoDiskCache {
     static let shared = VideoDiskCache()
+    static let maxCachedFileBytes: Int64 = 250 * 1024 * 1024
 
     private let cacheDir: URL
     private let maxCacheBytes: Int64 = 1_500 * 1024 * 1024
@@ -46,6 +49,7 @@ actor VideoDiskCache {
         "mov", "mp4", "m4v", "webm", "mkv", "avi", "3gp", "mts", "m2ts", "mpg", "mpeg", "ogv"
     ]
     private var inFlight: [String: Task<URL?, Never>] = [:]
+    private var failedUntil: [String: Date] = [:]
 
     init() {
         let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
@@ -100,7 +104,23 @@ actor VideoDiskCache {
         return url
     }
 
-    func prefetch(item: MediaItem, remoteURL: URL, directDriveToken: String? = nil) async -> URL? {
+    func removeCachedFile(itemId: String, fileName: String) {
+        let url = targetFileURL(itemId: itemId, fileName: fileName)
+        try? FileManager.default.removeItem(at: url)
+    }
+
+    func prefetch(
+        item: MediaItem,
+        remoteURL: URL,
+        directDriveToken: String? = nil,
+        allowServerFallback: Bool = true
+    ) async -> URL? {
+        guard item.size > 0, item.size <= Self.maxCachedFileBytes else {
+            return nil
+        }
+        if let until = failedUntil[item.id], until > Date() {
+            return nil
+        }
         if let existingURL = cachedFileURL(itemId: item.id, fileName: item.name, expectedSize: item.size) {
             try? FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: existingURL.path)
             return existingURL
@@ -112,6 +132,7 @@ actor VideoDiskCache {
         let destURL = targetFileURL(itemId: item.id, fileName: item.name)
         let dirURL = cacheDir
         let expectedSize = item.size
+        let canUseServerFallback = allowServerFallback || directDriveToken == nil
 
         let task = Task<URL?, Never>(priority: .utility) {
             let fm = FileManager.default
@@ -122,12 +143,15 @@ actor VideoDiskCache {
                 if let token = directDriveToken,
                    let directReq = DirectDriveSession.directDriveMediaRequest(fileId: item.id, token: token, timeout: 120),
                    let (tmp, resp) = try? await DirectDriveSession.shared.session.download(for: directReq),
-                   let http = resp as? HTTPURLResponse,
-                   http.statusCode == 200 {
-                    downloadedTempURL = tmp
+                   let http = resp as? HTTPURLResponse {
+                    if http.statusCode == 200 {
+                        downloadedTempURL = tmp
+                    } else {
+                        try? fm.removeItem(at: tmp)
+                    }
                 }
 
-                if downloadedTempURL == nil {
+                if downloadedTempURL == nil && canUseServerFallback {
                     var req = URLRequest(url: remoteURL)
                     req.timeoutInterval = 120
                     let (tmp, resp) = try await URLSession.shared.download(for: req)
@@ -164,7 +188,10 @@ actor VideoDiskCache {
         let result = await task.value
         inFlight[item.id] = nil
         if result != nil {
+            failedUntil.removeValue(forKey: item.id)
             enforceQuota()
+        } else {
+            failedUntil[item.id] = Date().addingTimeInterval(900)
         }
         return result
     }

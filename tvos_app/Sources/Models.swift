@@ -56,6 +56,7 @@ struct SlideshowSettings: Codable {
 }
 
 struct StatusResponse: Codable {
+    let lan_url: String?
     let storage_mode: String?
     let authenticated: Bool?
     let require_pin_for_read: Bool?
