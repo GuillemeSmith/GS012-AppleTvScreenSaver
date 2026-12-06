@@ -526,7 +526,7 @@ final class LocalWebServer {
     @MainActor var onLibraryChanged: (@MainActor () -> Void)?
     @MainActor var onDriveConnectionChanged: (@MainActor (DriveStatusSnapshot) -> Void)?
     @MainActor var onSecurityStateChanged: (@MainActor () -> Void)?
-    @MainActor var onServerStateChanged: (@MainActor (_ isReady: Bool, _ statusText: String) -> Void)?
+    @MainActor var onServerStateChanged: (@MainActor (_ isReady: Bool, _ errorDetail: String?) -> Void)?
 
     var isMasterConfigured: Bool {
         masterAuth.isConfigured
@@ -559,9 +559,9 @@ final class LocalWebServer {
         return URL(string: "\(loopbackBaseURL)/media/\(encodedId)/\(encodedName)?lt=\(loopbackToken)")
     }
 
-    private func notifyServerState(ready: Bool, text: String) {
+    private func notifyServerState(ready: Bool, errorDetail: String? = nil) {
         Task { @MainActor in
-            self.onServerStateChanged?(ready, text)
+            self.onServerStateChanged?(ready, errorDetail)
         }
     }
 
@@ -577,7 +577,7 @@ final class LocalWebServer {
     private func startListenerOnQueue() {
         guard shouldBeRunning, listener == nil else { return }
         guard let nwPort = NWEndpoint.Port(rawValue: port) else {
-            notifyServerState(ready: false, text: "Port \(port) invalide")
+            notifyServerState(ready: false, errorDetail: "Invalid port \(port)")
             return
         }
         let params = NWParameters.tcp
@@ -592,13 +592,13 @@ final class LocalWebServer {
                 guard let self else { return }
                 switch state {
                 case .setup:
-                    self.notifyServerState(ready: false, text: "Démarrage du serveur Web...")
+                    self.notifyServerState(ready: false, errorDetail: nil)
                 case .ready:
-                    self.notifyServerState(ready: true, text: "Serveur Web actif (port \(self.port))")
+                    self.notifyServerState(ready: true, errorDetail: nil)
                 case .waiting(let err):
-                    self.notifyServerState(ready: false, text: "Serveur Web en attente : \(err.localizedDescription)")
+                    self.notifyServerState(ready: false, errorDetail: err.localizedDescription)
                 case .failed(let err):
-                    self.notifyServerState(ready: false, text: "Redémarrage serveur Web (\(err.localizedDescription))")
+                    self.notifyServerState(ready: false, errorDetail: err.localizedDescription)
                     if let newListener, self.listener === newListener {
                         self.listener = nil
                     }
@@ -619,7 +619,7 @@ final class LocalWebServer {
                             self.startListenerOnQueue()
                         }
                     } else {
-                        self.notifyServerState(ready: false, text: "Serveur Web arrêté")
+                        self.notifyServerState(ready: false, errorDetail: nil)
                     }
                 @unknown default:
                     break
@@ -629,7 +629,7 @@ final class LocalWebServer {
             newListener.start(queue: queue)
         } catch {
             listener = nil
-            notifyServerState(ready: false, text: "Erreur port \(port) : \(error.localizedDescription)")
+            notifyServerState(ready: false, errorDetail: error.localizedDescription)
             if shouldBeRunning {
                 queue.asyncAfter(deadline: .now() + 1.5) { [weak self] in
                     guard let self, self.shouldBeRunning, self.listener == nil else { return }
@@ -1205,6 +1205,7 @@ final class LocalWebServer {
                         "show_clock": ss.show_clock,
                         "show_qr_on_tv": ss.show_qr_on_tv,
                         "layout_mode": ss.layout_mode,
+                        "language": ss.language,
                     ],
                     "gdrive": [
                         "client_id": snap.clientId,
@@ -1366,6 +1367,9 @@ final class LocalWebServer {
                     if let qr = incoming["show_qr_on_tv"] as? Bool { current.show_qr_on_tv = qr }
                     if let layout = incoming["layout_mode"] as? String, layout == "mosaic" || layout == "single" {
                         current.layout_mode = layout
+                    }
+                    if let lang = incoming["language"] as? String, lang == "en" || lang == "fr" {
+                        current.language = lang
                     }
                     await MainActor.run {
                         self.onSettingsUpdated?(current)
@@ -1576,6 +1580,7 @@ final class LocalWebServer {
         let isMaster = masterAuth.isMasterAuthenticated(cookieHeader: headers["cookie"])
         let configured = masterAuth.isConfigured
         let guestUpload = masterAuth.allowGuestUpload
+        let ss = await currentSlideshowSettings()
 
         guard isMaster else {
             return [
@@ -1583,16 +1588,17 @@ final class LocalWebServer {
                 "authenticated": false,
                 "allow_guest_upload": guestUpload,
                 "gdrive_connected": snap.connected,
+                "language": ss.language,
             ]
         }
 
-        let ss = await currentSlideshowSettings()
         let ip = LANIPDetector.detectIPv4()
         let lan = "http://\(ip):\(port)"
         return [
             "master_configured": configured,
             "authenticated": true,
             "allow_guest_upload": guestUpload,
+            "language": ss.language,
             "lan_ip": ip,
             "port": Int(port),
             "lan_url": lan,
@@ -1611,6 +1617,7 @@ final class LocalWebServer {
                 "show_clock": ss.show_clock,
                 "show_qr_on_tv": ss.show_qr_on_tv,
                 "layout_mode": ss.layout_mode,
+                "language": ss.language,
             ],
         ]
     }

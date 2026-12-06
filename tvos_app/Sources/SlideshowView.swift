@@ -32,6 +32,7 @@ private enum SettingsFocus: Hashable {
     case clock
     case refreshDrive
     case next
+    case language
     case driveConnection
     case close
 }
@@ -103,7 +104,10 @@ struct SlideshowView: View {
                             .shadow(color: .black.opacity(0.85), radius: 14, x: 0, y: 2)
                         Spacer()
                         if showRemoteHint && !showOverlay {
-                            Text("Clic central : Réglages • ◀ ▶ : Naviguer • Retour : Quitter")
+                            Text(t(
+                                "Center click: Settings • ◀ ▶: Navigate • Menu: Exit",
+                                "Clic central : Réglages • ◀ ▶ : Naviguer • Retour : Quitter"
+                            ))
                                 .font(.caption)
                                 .foregroundColor(.white.opacity(0.88))
                                 .padding(.horizontal, 16)
@@ -122,7 +126,7 @@ struct SlideshowView: View {
                 VStack {
                     HStack {
                         Spacer()
-                        Label("En pause", systemImage: "pause.circle.fill")
+                        Label(t("Paused", "En pause"), systemImage: "pause.circle.fill")
                             .font(.headline)
                             .padding(.horizontal, 18)
                             .padding(.vertical, 10)
@@ -238,9 +242,23 @@ struct SlideshowView: View {
         }
     }
 
+    private func t(_ en: String, _ fr: String) -> String {
+        client.isFrench ? fr : en
+    }
+
+    private var localizedWebServerStatusText: String {
+        if client.isWebServerReady {
+            return t("Web server active (port 8090)", "Serveur Web actif (port 8090)")
+        }
+        if let detail = client.webServerErrorDetail, !detail.isEmpty {
+            return t("Web server issue: \(detail)", "Serveur Web : \(detail)")
+        }
+        return t("Starting web server...", "Démarrage du serveur Web...")
+    }
+
     private func formattedClock(_ date: Date) -> String {
         let fmt = DateFormatter()
-        fmt.locale = Locale(identifier: "fr_FR")
+        fmt.locale = Locale(identifier: client.isFrench ? "fr_FR" : "en_US")
         fmt.dateFormat = "HH:mm"
         return fmt.string(from: date)
     }
@@ -249,7 +267,7 @@ struct SlideshowView: View {
         HStack(alignment: .center, spacing: 44) {
             VStack(spacing: 22) {
                 if client.isLoading {
-                    ProgressView("Chargement depuis Google Drive...")
+                    ProgressView(t("Loading from Google Drive...", "Chargement depuis Google Drive..."))
                         .font(.title3)
                 } else {
                     Image(systemName: "photo.on.rectangle.angled")
@@ -257,15 +275,18 @@ struct SlideshowView: View {
                         .foregroundColor(.blue)
                     Text("Apple TV Souvenirs")
                         .font(.title2.bold())
-                    Text(client.errorMessage ?? "Aucun média trouvé dans le dossier « \(client.driveStatus.folderName) ».")
+                    Text(client.errorMessage ?? t(
+                        "No media found in folder \"\(client.driveStatus.folderName)\".",
+                        "Aucun média trouvé dans le dossier « \(client.driveStatus.folderName) »."
+                    ))
                         .foregroundColor(.secondary)
                         .multilineTextAlignment(.center)
                         .frame(maxWidth: 620)
                     HStack(spacing: 20) {
-                        Button("Réessayer") {
+                        Button(t("Retry", "Réessayer")) {
                             client.reconnect()
                         }
-                        Button("Connexion Google Drive") {
+                        Button(t("Google Drive Connection", "Connexion Google Drive")) {
                             showConnectionPage = true
                         }
                     }
@@ -281,7 +302,7 @@ struct SlideshowView: View {
                         .frame(width: 210, height: 210)
                         .padding(14)
                         .background(Color.white, in: RoundedRectangle(cornerRadius: 16))
-                    Text("Ajouter des photos / vidéos")
+                    Text(t("Add photos / videos", "Ajouter des photos / vidéos"))
                         .font(.headline)
                     Text(client.localWebURL)
                         .font(.caption2.monospaced())
@@ -301,9 +322,12 @@ struct SlideshowView: View {
                             .font(.system(size: 42))
                             .foregroundColor(.blue)
                         VStack(alignment: .leading, spacing: 4) {
-                            Text("Connexion Google Drive")
+                            Text(t("Google Drive Connection", "Connexion Google Drive"))
                                 .font(.title2.bold())
-                            Text("100 % autonome sur Apple TV — sans Raspberry Pi")
+                            Text(t(
+                                "100% standalone on Apple TV — no Raspberry Pi needed",
+                                "100 % autonome sur Apple TV — sans Raspberry Pi"
+                            ))
                                 .font(.subheadline)
                                 .foregroundColor(.secondary)
                         }
@@ -311,16 +335,28 @@ struct SlideshowView: View {
 
                     if client.driveStatus.connected {
                         Label(
-                            "Connecté au dossier « \(client.driveStatus.folderName) »",
+                            t(
+                                "Connected to folder \"\(client.driveStatus.folderName)\"",
+                                "Connecté au dossier « \(client.driveStatus.folderName) »"
+                            ),
                             systemImage: "checkmark.circle.fill"
                         )
                         .font(.headline)
                         .foregroundColor(.green)
                     } else {
                         VStack(alignment: .leading, spacing: 10) {
-                            Text("1. Scannez le code QR avec votre téléphone (même Wi-Fi) ou ouvrez l'adresse ci-contre.")
-                            Text("2. Suivez le guide rapide pour coller votre Client ID & Secret Google Drive.")
-                            Text("3. L'Apple TV synchronisera automatiquement vos photos et vidéos !")
+                            Text(t(
+                                "1. Scan the QR code with your phone (same Wi-Fi) or open the address on the right.",
+                                "1. Scannez le code QR avec votre téléphone (même Wi-Fi) ou ouvrez l'adresse ci-contre."
+                            ))
+                            Text(t(
+                                "2. Follow the quick guide to paste your Google Drive Client ID & Secret.",
+                                "2. Suivez le guide rapide pour coller votre Client ID & Secret Google Drive."
+                            ))
+                            Text(t(
+                                "3. Apple TV will automatically sync your photos and videos!",
+                                "3. L'Apple TV synchronisera automatiquement vos photos et vidéos !"
+                            ))
                         }
                         .font(.callout)
                         .foregroundColor(.secondary)
@@ -334,16 +370,16 @@ struct SlideshowView: View {
 
                     HStack(spacing: 16) {
                         if client.driveStatus.connected {
-                            Button("Retour au diaporama") {
+                            Button(t("Back to slideshow", "Retour au diaporama")) {
                                 confirmResetMaster = false
                                 showConnectionPage = false
                             }
-                            Button("↻ Actualiser Drive") {
+                            Button(t("↻ Refresh Drive", "↻ Actualiser Drive")) {
                                 confirmResetMaster = false
                                 client.reconnect()
                                 showConnectionPage = false
                             }
-                            Button("Déconnecter Google Drive") {
+                            Button(t("Disconnect Google Drive", "Déconnecter Google Drive")) {
                                 Task {
                                     confirmResetMaster = false
                                     await client.disconnectDrive()
@@ -351,10 +387,12 @@ struct SlideshowView: View {
                                 }
                             }
                         } else {
-                            Button("↻ Vérifier la connexion") {
+                            Button(t("↻ Check connection", "↻ Vérifier la connexion")) {
                                 client.reconnect()
                             }
-                            Button(showManualForm ? "Masquer la saisie TV" : "Saisir sur l'Apple TV") {
+                            Button(showManualForm
+                                   ? t("Hide TV form", "Masquer la saisie TV")
+                                   : t("Enter on Apple TV", "Saisir sur l'Apple TV")) {
                                 if showManualForm {
                                     manualClientId = ""
                                     manualClientSecret = ""
@@ -365,23 +403,29 @@ struct SlideshowView: View {
                                 showManualForm.toggle()
                             }
                         }
+                        Button(client.isFrench ? "🌐 Langue : Français" : "🌐 Language: English") {
+                            client.toggleLanguage()
+                        }
                     }
 
                     if client.isMasterConfigured {
                         HStack(spacing: 14) {
-                            Label("Accès Web protégé par mot de passe Maître", systemImage: "lock.shield.fill")
+                            Label(
+                                t("Web access protected by Master password", "Accès Web protégé par mot de passe Maître"),
+                                systemImage: "lock.shield.fill"
+                            )
                                 .font(.footnote)
                                 .foregroundColor(.green)
                             if confirmResetMaster {
-                                Button("Confirmer la réinitialisation") {
+                                Button(t("Confirm reset", "Confirmer la réinitialisation")) {
                                     client.resetMasterAccess()
                                     confirmResetMaster = false
                                 }
-                                Button("Annuler") {
+                                Button(t("Cancel", "Annuler")) {
                                     confirmResetMaster = false
                                 }
                             } else {
-                                Button("🔑 Réinitialiser l'accès Maître") {
+                                Button(t("🔑 Reset Master Access", "🔑 Réinitialiser l'accès Maître")) {
                                     confirmResetMaster = true
                                 }
                             }
@@ -390,14 +434,16 @@ struct SlideshowView: View {
 
                     if showManualForm && !client.driveStatus.connected {
                         VStack(alignment: .leading, spacing: 12) {
-                            TextField("Client ID Google", text: $manualClientId)
+                            TextField(t("Google Client ID", "Client ID Google"), text: $manualClientId)
                                 .frame(width: 680)
-                            SecureField("Client Secret Google", text: $manualClientSecret)
+                            SecureField(t("Google Client Secret", "Client Secret Google"), text: $manualClientSecret)
                                 .frame(width: 680)
-                            TextField("Nom ou URL du dossier Google Drive", text: $manualFolderName)
+                            TextField(t("Google Drive folder name or URL", "Nom ou URL du dossier Google Drive"), text: $manualFolderName)
                                 .frame(width: 680)
                             HStack(spacing: 14) {
-                                Button(isManualBusy ? "Génération..." : "1. Générer le lien Google") {
+                                Button(isManualBusy
+                                       ? t("Generating...", "Génération...")
+                                       : t("1. Generate Google link", "1. Générer le lien Google")) {
                                     Task {
                                         isManualBusy = true
                                         manualAuthError = nil
@@ -416,7 +462,10 @@ struct SlideshowView: View {
                                 .disabled(isManualBusy)
                             }
                             if !manualAuthURL.isEmpty {
-                                Text("Ouvrez ce lien sur téléphone/PC ou utilisez plutôt la page Web QR :")
+                                Text(t(
+                                    "Open this link on phone/PC or use the QR web page instead:",
+                                    "Ouvrez ce lien sur téléphone/PC ou utilisez plutôt la page Web QR :"
+                                ))
                                     .font(.caption)
                                     .foregroundColor(.secondary)
                                 Text(manualAuthURL)
@@ -424,9 +473,14 @@ struct SlideshowView: View {
                                     .foregroundColor(.blue)
                                     .lineLimit(3)
                                     .frame(maxWidth: 680, alignment: .leading)
-                                TextField("2. Collez l'URL localhost ou le code Google", text: $manualAuthCode)
+                                TextField(t(
+                                    "2. Paste the localhost URL or Google code",
+                                    "2. Collez l'URL localhost ou le code Google"
+                                ), text: $manualAuthCode)
                                     .frame(width: 680)
-                                Button(isManualBusy ? "Validation..." : "Valider le code Google") {
+                                Button(isManualBusy
+                                       ? t("Validating...", "Validation...")
+                                       : t("Validate Google code", "Valider le code Google")) {
                                     Task {
                                         isManualBusy = true
                                         manualAuthError = nil
@@ -461,9 +515,9 @@ struct SlideshowView: View {
                             .padding(16)
                             .background(Color.white, in: RoundedRectangle(cornerRadius: 18))
                     }
-                    Text("Scanner avec votre téléphone")
+                    Text(t("Scan with your phone", "Scanner avec votre téléphone"))
                         .font(.headline)
-                    Text("Connectez Drive & envoyez vos médias")
+                    Text(t("Connect Drive & upload media", "Connectez Drive & envoyez vos médias"))
                         .font(.caption)
                         .foregroundColor(.secondary)
                     Text(client.localWebURL)
@@ -472,7 +526,7 @@ struct SlideshowView: View {
                         .multilineTextAlignment(.center)
 
                     Label(
-                        client.webServerStatusText,
+                        localizedWebServerStatusText,
                         systemImage: client.isWebServerReady ? "checkmark.circle.fill" : "exclamationmark.triangle.fill"
                     )
                     .font(.caption2)
@@ -481,7 +535,10 @@ struct SlideshowView: View {
 
                     if !client.isMasterConfigured, let setupCode = client.masterSetupCode {
                         VStack(spacing: 6) {
-                            Text("Code d'activation Maître (usage unique)")
+                            Text(t(
+                                "Master activation code (one-time)",
+                                "Code d'activation Maître (usage unique)"
+                            ))
                                 .font(.caption.bold())
                                 .foregroundColor(.yellow)
                             Text(formattedSetupCode(setupCode))
@@ -490,7 +547,10 @@ struct SlideshowView: View {
                                 .padding(.horizontal, 18)
                                 .padding(.vertical, 8)
                                 .background(Color.blue.opacity(0.28), in: RoundedRectangle(cornerRadius: 12))
-                            Text("Saisissez ce code sur votre téléphone pour définir votre mot de passe Maître.")
+                            Text(t(
+                                "Enter this code on your phone to set your Master password.",
+                                "Saisissez ce code sur votre téléphone pour définir votre mot de passe Maître."
+                            ))
                                 .font(.caption2)
                                 .foregroundColor(.secondary)
                                 .multilineTextAlignment(.center)
@@ -537,7 +597,7 @@ struct SlideshowView: View {
             HStack(alignment: .center, spacing: 36) {
                 VStack(spacing: 20) {
                     VStack(spacing: 4) {
-                        Text("Apple TV Souvenirs — Réglages")
+                        Text(t("Apple TV Souvenirs — Settings", "Apple TV Souvenirs — Réglages"))
                             .font(.title2.bold())
                         Text("☁️ Google Drive : \(client.driveStatus.folderName)")
                             .font(.subheadline)
@@ -545,25 +605,34 @@ struct SlideshowView: View {
                     }
 
                     HStack(spacing: 14) {
-                        Button(client.effectiveLayoutMode == "single" ? "Mode : Solo" : "Mode : Mosaïque") {
+                        Button(client.effectiveLayoutMode == "single"
+                               ? t("Mode: Solo", "Mode : Solo")
+                               : t("Mode: Mosaic", "Mode : Mosaïque")) {
                             client.toggleLayoutMode()
                             resetSettingsAutoCloseTimer()
                         }
                         .focused($focusedSetting, equals: .layout)
 
-                        Button(client.effectiveMuted ? "Son : Muet" : "Son : Activé") {
+                        Button(client.effectiveMuted
+                               ? t("Sound: Muted", "Son : Muet")
+                               : t("Sound: On", "Son : Activé")) {
                             client.toggleMute()
                             resetSettingsAutoCloseTimer()
                         }
                         .focused($focusedSetting, equals: .mute)
 
-                        Button(client.isPaused ? "Reprendre" : "Pause") {
+                        Button(client.isPaused
+                               ? t("Resume", "Reprendre")
+                               : t("Pause", "Pause")) {
                             client.togglePause()
                             resetSettingsAutoCloseTimer()
                         }
                         .focused($focusedSetting, equals: .pause)
 
-                        Button("Durée : \(client.effectivePhotoDurationSec)s") {
+                        Button(t(
+                            "Duration: \(client.effectivePhotoDurationSec)s",
+                            "Durée : \(client.effectivePhotoDurationSec)s"
+                        )) {
                             client.cyclePhotoDuration()
                             resetSettingsAutoCloseTimer()
                         }
@@ -571,25 +640,29 @@ struct SlideshowView: View {
                     }
 
                     HStack(spacing: 14) {
-                        Button(client.settings.shuffle ? "Aléatoire : Oui" : "Aléatoire : Non") {
+                        Button(client.settings.shuffle
+                               ? t("Shuffle: On", "Aléatoire : Oui")
+                               : t("Shuffle: Off", "Aléatoire : Non")) {
                             client.toggleShuffle()
                             resetSettingsAutoCloseTimer()
                         }
                         .focused($focusedSetting, equals: .shuffle)
 
-                        Button(client.settings.show_clock ? "Horloge : Oui" : "Horloge : Non") {
+                        Button(client.settings.show_clock
+                               ? t("Clock: On", "Horloge : Oui")
+                               : t("Clock: Off", "Horloge : Non")) {
                             client.toggleShowClock()
                             resetSettingsAutoCloseTimer()
                         }
                         .focused($focusedSetting, equals: .clock)
 
-                        Button("↻ Actualiser Drive") {
+                        Button(t("↻ Refresh Drive", "↻ Actualiser Drive")) {
                             client.refreshLibraryNow()
                             showOverlay = false
                         }
                         .focused($focusedSetting, equals: .refreshDrive)
 
-                        Button("Suivant ⏭") {
+                        Button(t("Next ⏭", "Suivant ⏭")) {
                             showOverlay = false
                             client.showStep(1)
                         }
@@ -597,19 +670,28 @@ struct SlideshowView: View {
                     }
 
                     HStack(spacing: 16) {
-                        Button("☁️ Connexion Google Drive") {
+                        Button(client.isFrench ? "🌐 Langue : Français" : "🌐 Language: English") {
+                            client.toggleLanguage()
+                            resetSettingsAutoCloseTimer()
+                        }
+                        .focused($focusedSetting, equals: .language)
+
+                        Button(t("☁️ Google Drive Connection", "☁️ Connexion Google Drive")) {
                             showOverlay = false
                             showConnectionPage = true
                         }
                         .focused($focusedSetting, equals: .driveConnection)
 
-                        Button("Fermer") {
+                        Button(t("Close", "Fermer")) {
                             showOverlay = false
                         }
                         .focused($focusedSetting, equals: .close)
                     }
 
-                    Text("Clic central = Réglages • Gauche/Droite = Précédent/Suivant • Play/Pause = Pause • Menu/Retour = Quitter")
+                    Text(t(
+                        "Center click = Settings • Left/Right = Previous/Next • Play/Pause = Pause • Menu = Exit",
+                        "Clic central = Réglages • Gauche/Droite = Précédent/Suivant • Play/Pause = Pause • Menu/Retour = Quitter"
+                    ))
                         .font(.footnote)
                         .foregroundColor(.secondary)
                         .multilineTextAlignment(.center)
@@ -625,9 +707,9 @@ struct SlideshowView: View {
                             .padding(14)
                             .background(Color.white, in: RoundedRectangle(cornerRadius: 16))
                     }
-                    Text("Ajouter des médias / Réglages")
+                    Text(t("Add media / Settings", "Ajouter des médias / Réglages"))
                         .font(.headline)
-                    Text("Scannez sur le même Wi-Fi")
+                    Text(t("Scan on the same Wi-Fi", "Scannez sur le même Wi-Fi"))
                         .font(.caption)
                         .foregroundColor(.secondary)
                     Text(client.localWebURL)
@@ -637,11 +719,14 @@ struct SlideshowView: View {
                         .multilineTextAlignment(.center)
                         .frame(maxWidth: 250)
                     if !client.isMasterConfigured, let setupCode = client.masterSetupCode {
-                        Text("Code Maître : \(formattedSetupCode(setupCode))")
+                        Text(t(
+                            "Master code: \(formattedSetupCode(setupCode))",
+                            "Code Maître : \(formattedSetupCode(setupCode))"
+                        ))
                             .font(.caption.bold().monospaced())
                             .foregroundColor(.yellow)
                     } else {
-                        Text("🔒 Accès Maître requis")
+                        Text(t("🔒 Master access required", "🔒 Accès Maître requis"))
                             .font(.caption2)
                             .foregroundColor(.green)
                     }

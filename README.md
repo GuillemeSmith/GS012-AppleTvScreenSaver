@@ -1,74 +1,152 @@
-# Apple TV Souvenirs — Serveur Média Wi-Fi Local
+# Apple TV Souvenirs
 
-Un serveur ultra-léger (**~20 Mo de RAM**, **0 % de CPU au repos**, aucune dépendance externe) conçu pour afficher vos **photos et vidéos** sur votre **Apple TV**, uniquement depuis votre réseau Wi-Fi local, avec :
+**100% standalone Apple TV (tvOS) animated screensaver and photo/video mosaic frame** — synced directly with your Google Drive folder, controlled from your phone over local Wi-Fi, with Master-only security and optional Home Assistant automation.
 
-- 📱 **Page d'ajout Wi-Fi protégée par code PIN** (QR code à scanner depuis n'importe quel téléphone sur le Wi-Fi, glisser-déposer, barre de progression, envoi direct vers Google Drive).
-- ☁️ **100 % Google Drive Cloud (0 Mo stocké sur le Raspberry Pi)** : synchronisation automatique bidirectionnelle avec votre dossier Google Drive associé (`AppleTV-Souvenirs` ou n'importe quel dossier existant via son URL). Ajoutez ou supprimez vos photos/vidéos indifféremment depuis le serveur ou directement dans Google Drive !
-- 🔒 **Strictement limité au Wi-Fi local** : toute adresse IP publique est automatiquement bloquée (`403 Forbidden`), et l'ajout/suppression/réglages sont protégés par un code PIN (avec blocage anti-bruteforce).
-- 📺 **Compatible Apple TV gratuitement** : application native tvOS (`tvos_app/`), serveur **WebDAV** intégré (`/webdav/`), playlist **M3U** (`/playlist.m3u`), et lecteur diaporama plein écran **Ken Burns + Vidéos** (`/tv`).
+No Raspberry Pi, Mac, or always-on PC bridge is required.
 
 ---
 
-## Option A — Installer sur votre Raspberry Pi avec Home Assistant (Recommandé)
+## Features
 
-Votre Raspberry Pi qui fait déjà tourner Home Assistant peut héberger ce serveur sans aucun effort (~20 Mo de RAM).
-
-### Via GitHub (depuis l'interface Home Assistant, même à distance)
-1. Assurez-vous que votre dépôt GitHub `https://github.com/GuillemeSmith/GS012-AppleTvScreenSaver` est **Public** et à jour (`git push`).
-2. Dans Home Assistant, allez dans **Paramètres → Modules complémentaires → Boutique des modules complémentaires**.
-3. Cliquez sur les **trois points (⋮) en haut à droite → Dépôts**.
-4. Collez l'URL `https://github.com/GuillemeSmith/GS012-AppleTvScreenSaver`, cliquez sur **Ajouter**, puis fermez et actualisez la page.
-5. Dans la boutique, ouvrez **Apple TV Souvenirs (Serveur Média Local)** puis cliquez sur **Installer**.
-6. Dans l'onglet **Configuration**, changez `initial_pin` (par défaut `1234`) si souhaité et cliquez sur **Enregistrer**.
-7. Dans l'onglet **Infos**, activez **Démarrer au démarrage** (et **Watchdog**) puis cliquez sur **Démarrer**.
-8. Depuis votre réseau Wi-Fi local, cliquez sur **Ouvrir l'interface Web** (ou allez sur `http://<IP_DE_VOTRE_PI>:8090`).
-
-*(Alternative locale sans GitHub : copiez le sous-dossier `appletv_souvenirs` dans `/addons/appletv_souvenirs` sur votre Raspberry Pi via Samba/SSH/Studio Code Server, puis cliquez sur **⋮ → Rechercher les mises à jour** dans la boutique des modules complémentaires.)*
+- **100% Standalone on Apple TV (`tvos_app/`)**: Runs an embedded local web portal (`http://<APPLE_TV_IP>:8090`), connects directly to Google Drive APIs, caches videos locally, and streams full-screen animated mosaics (mixed photos & videos, portrait trio/duo, Bento, 2×2 grid, Ken Burns effect, optional clock).
+- **Master-Only Security (Hardware Keychain)**:
+  - Credentials (`Client ID`, `Client Secret`, Google OAuth tokens) and password hashes (PBKDF2-HMAC-SHA256) are stored in the tvOS hardware-backed Keychain.
+  - First-time web access requires a **one-time 6-digit Master activation code** shown physically on your TV screen.
+  - Only the Master can connect/disconnect Google Drive, view the gallery, delete media, or change settings.
+  - Public/non-LAN IP addresses are blocked, mutation endpoints check Same-Origin/Host headers, and failed logins are rate-limited.
+- **Optional Guest Upload-Only Mode**: Temporarily let family or party guests upload photos and videos from their phone on your Wi-Fi without seeing your existing gallery, settings, or Google Drive credentials.
+- **Bilingual UI (English / French)**: Defaults to **English**, with instant switching between **English** and **Français** directly on the Apple TV or in the web portal.
+- **Muted by Default**: Video sound starts **muted by default** (can be toggled on anytime from the Apple TV settings overlay or the web portal).
+- **Home Assistant Integration**: Launch the slideshow automatically via Apple TV deep links (`souvenirs://open`) or `media_player.select_source`.
 
 ---
 
-## Option B — Lancer sur votre PC Windows
+## 1. Installation
 
-1. Double-cliquez sur **`lancer_windows.bat`** (ouvre automatiquement l'interface web dans votre navigateur).
-2. *(Optionnel)* Pour le lancer silencieusement en arrière-plan sans fenêtre noire, double-cliquez sur **`lancer_arriere_plan_windows.vbs`**.
-3. *(Optionnel)* Pour qu'il démarre tout seul avec Windows, lancez **`activer_demarrage_auto_windows.bat`**.
-4. Si le pare-feu Windows demande l'autorisation pour Python sur le **Réseau privé**, acceptez pour que votre téléphone et l'Apple TV puissent s'y connecter sur le Wi-Fi.
+### Step A — Download or Build `AppleTVSouvenirs.ipa`
 
----
+1. Push to `main` (or open the **Actions** tab on GitHub → **Build Apple TV Souvenirs (tvOS IPA)** → **Run workflow**).
+2. Wait for the workflow to complete and download the **`AppleTVSouvenirs-tvOS-IPA`** artifact.
+3. Unzip the archive to get **`AppleTVSouvenirs.ipa`**.
 
-## Connecter votre stockage Google Drive (100 % Cloud, 0 Mo local)
+### Step B — Sideload onto Apple TV with `atvloadly` (Wireless + Auto-Renewal)
 
-1. Ouvrez l'interface Web → **⚙️ Réglages**.
-2. Suivez le mini-guide intégré dans la fenêtre Réglages : créez un projet gratuit sur *Google Cloud Console*, activez *Google Drive API*, puis créez un *ID client OAuth* de type **Application de bureau** *(nom donné par Google à la clé OAuth permettant la synchronisation bidirectionnelle complète du dossier — rien n'est installé sur PC et 0 Mo n'est stocké sur le Raspberry Pi)*.
-3. Entrez votre `Client ID` et `Client Secret`, indiquez le nom (ou collez l'URL) de votre dossier Google Drive, puis cliquez sur **Connecter Google Drive**.
-4. Une fois connecté, tout fichier ajouté ou supprimé **directement dans ce dossier Google Drive** ou **via la page Web du serveur** apparaît automatiquement sur le serveur et sur l'Apple TV.
+1. Download **`atvloadly`** from [github.com/bitxeno/atvloadly/releases](https://github.com/bitxeno/atvloadly/releases):
+   - **Windows**: Install the native `atvloadly-*-setup.exe` app (recommended on Windows so mDNS/Wi-Fi Apple TV discovery works directly).
+   - **Linux**: Run the `bitxeno/atvloadly:latest` Docker container with `/var/run/dbus` and `/var/run/avahi-daemon` mounted.
+2. On your **Apple TV**: open **Settings → Remotes and Devices → Remote App and Devices** and pair your computer with `atvloadly`.
+3. Sign in inside `atvloadly` with a free Apple Account *(a dedicated secondary Apple Account is recommended)* and install `AppleTVSouvenirs.ipa`.
+4. `atvloadly` will automatically re-sign the app over Wi-Fi before the 7-day free certificate expires whenever your computer is on the same network.
 
----
+### Step C — Allow Local Network Access on tvOS
 
-## Installer l'application native Apple TV (`Apple TV Souvenirs`)
-
-L'application native tvOS (`tvos_app/`) affiche directement sur l'Apple TV la **mosaïque animée plein écran** (photos + vidéos mélangées dans les tuiles, plusieurs photos/vidéos verticales côte à côte, Bento, horloge) sans iPhone ni Mac allumé.
-
-1. **Compiler gratuitement l'`.ipa` via GitHub Actions** :
-   - Poussez le dépôt sur GitHub (`git push`).
-   - Ouvrez l'onglet **Actions** de votre dépôt GitHub → **Build Apple TV Souvenirs (tvOS IPA)** (lancez-le manuellement avec *Run workflow* si besoin).
-   - Téléchargez l'artefact **`AppleTVSouvenirs-tvOS-IPA`** et décompressez **`AppleTVSouvenirs.ipa`**.
-2. **Installer et renouveler automatiquement sans fil avec `atvloadly`** :
-   - Sur **Windows**, installez l'application native **`atvloadly-*-setup.exe`** depuis [github.com/bitxeno/atvloadly/releases](https://github.com/bitxeno/atvloadly/releases) *(sur Windows, la version native gère directement la découverte Wi-Fi/mDNS de l'Apple TV, contrairement à Docker Desktop qui isole le réseau en NAT ; sur un serveur **Linux**, utilisez `bitxeno/atvloadly:latest` en Docker avec `/var/run/dbus` et `/var/run/avahi-daemon`)*.
-   - Sur l'Apple TV : **Réglages → Télécommandes et appareils → App Remote et appareils**.
-   - Jumelez l'Apple TV dans `atvloadly`, connectez un compte Apple gratuit *(un compte secondaire dédié est conseillé)*, puis ajoutez `AppleTVSouvenirs.ipa`. **`atvloadly` re-signera automatiquement l'app en Wi-Fi avant l'expiration des 7 jours** tant que le PC est allumé sur le réseau de temps en temps.
-3. **Configurer l'app et l'automatisation Home Assistant** :
-   - Au premier lancement sur l'Apple TV, appuyez sur **Menu / Retour** pour saisir l'adresse du serveur (`http://<IP_DU_PI>:8090`).
-   - Dans Home Assistant, utilisez `media_player.select_source` avec `source: "Apple TV Souvenirs"` pour lancer le screensaver automatiquement quand l'Apple TV est inactive.
+On first launch (or in Apple TV **Settings → Apps → Apple TV Souvenirs → Local Network**), make sure **Local Network** permission is **Allowed** so phones on your Wi-Fi can reach port `8090`.
 
 ---
 
-## Afficher sur l'Apple TV (autres méthodes gratuites)
+## 2. First-Time Setup (Master Password & Google Drive)
 
-1. **VLC ou Owlfiles sur Apple TV (100 % gratuit — Photos + Vidéos)** :
-   - Installez **Owlfiles** ou **VLC** depuis l'App Store de l'Apple TV.
-   - Ajoutez un serveur **WebDAV** avec l'URL affichée dans l'app (`http://<IP_LOCALE>:8090/webdav/`), ou ouvrez `http://<IP_LOCALE>:8090/playlist.m3u` dans *VLC → Flux réseau*.
-2. **AirPlay + Mode TV (`/tv`)** :
-   - Ouvrez `http://<IP_LOCALE>:8090/tv` sur un iPhone, iPad ou Mac et envoyez l'affichage vers l'Apple TV via **AirPlay** (transitions fondues, effet Ken Burns sur les photos, enchaînement automatique des vidéos).
-3. **Économiseur d'écran natif Apple TV (Photos uniquement)** :
-   - Apple limite le screensaver système natif aux photos via **iCloud** ou **Partage à domicile iTunes** (sur Windows/Mac, pointez iTunes vers le dossier de médias local du serveur), ou via l'app gratuite **TV Gallery for Google Photos**.
+When the app launches for the first time, it shows a **QR code**, the local URL (`http://<APPLE_TV_IP>:8090`), live web server status (`Web server active (port 8090)`), and a **6-digit Master activation code**.
+
+1. **Scan the QR code** with your phone on the same Wi-Fi (or open `http://<APPLE_TV_IP>:8090` in a browser).
+2. **Activate Master Access**:
+   - Enter the **6-digit code** displayed on the TV screen.
+   - Choose a **Master password** (6–64 characters).
+   - *(If you ever forget the Master password, open **Google Drive Connection** on the Apple TV and select **Reset Master Access** to generate a new 6-digit code on the TV.)*
+3. **Connect Google Drive** (free, ~3 minutes):
+   - Open [Google Cloud Console](https://console.cloud.google.com/) and create a free project.
+   - Go to **APIs & Services → Library** and enable **Google Drive API**.
+   - Go to **OAuth consent screen**, choose **External**, and add your Google account email under **Test users**.
+   - Go to **Credentials → Create Credentials → OAuth client ID**, select **Desktop app**, and copy your **Client ID** and **Client Secret**.
+   - Paste them into the Apple TV Souvenirs web portal, pick a folder name (default `AppleTV-Souvenirs`) or paste an existing Google Drive folder URL, and click **Connect Google Drive**.
+   - Open the generated Google authorization link, sign in and grant access, then copy the final `http://localhost:...` redirect URL from your browser's address bar *(showing "Site can't be reached" is normal)* and paste it back into the portal to finish pairing.
+
+---
+
+## 3. Using the App
+
+### Siri Remote Controls (on Apple TV)
+- **Center Click / Up / Down**: Open the quick Settings overlay (auto-closes after 10 seconds of inactivity).
+- **Left / Right (press or swipe)**: Previous / Next slide.
+- **Play / Pause**: Pause / Resume slideshow.
+- **Menu / Back**: Close overlay or exit app.
+
+### Settings (Apple TV Overlay & Web Portal)
+- **Language**: Switch between **English** (default) and **Français** (`🌐 Language: English` / `🌐 Langue : Français`).
+- **Screen Layout**: Animated **Mosaic** (mixed photos & videos) or **Single** full-screen media.
+- **Video Sound**: **Muted by default** (`Sound: Muted`); toggle anytime on TV or in Web Settings.
+- **Photo Duration**: 5s, 8s, 12s, 15s, 20s, or 30s (or 2–120s in the web portal).
+- **Shuffle / Clock**: Toggle random order and bottom-left clock display.
+
+### Enabling Guest Uploads ("Invite" / Blind Drop-Off Mode)
+By default, **nobody except the Master** can upload, view, or change anything on `http://<APPLE_TV_IP>:8090`. To let guests or invited friends send photos/videos from their phone during an event **without letting them view your gallery, Google Drive credentials, or settings**:
+
+1. Open `http://<APPLE_TV_IP>:8090` on your phone and unlock with your **Master password**.
+2. Tap **⚙️ Settings** in the top bar.
+3. Under **Master Security**, enable **Allow guest uploads (blind drop-off only, no gallery/settings access)** and tap **Save**.
+4. Share the QR code or `http://<APPLE_TV_IP>:8090` with your guests on the same Wi-Fi:
+   - Unauthenticated guests only see the **Guest Drop-Off** upload card and can send photos/videos directly to your Google Drive folder and Apple TV slideshow.
+   - They **cannot** browse existing photos/videos, delete anything, view settings, or access any Google Drive secrets.
+5. When your event ends, uncheck **Allow guest uploads** and click **Save** (or tap **Sign out other devices** if needed).
+
+---
+
+## 4. Home Assistant Integration
+
+Because tvOS does not allow third-party apps to replace the system Aerial screensaver directly, you can use Home Assistant with the official **Apple TV** integration to launch **Apple TV Souvenirs** automatically or from a dashboard button.
+
+### Launch the App via `media_player.select_source`
+
+```yaml
+action: media_player.select_source
+target:
+  entity_id: media_player.apple_tv
+data:
+  source: "Apple TV Souvenirs"
+```
+
+### Launch via Deep Link (`souvenirs://open`)
+
+The app registers the `souvenirs://open` URL scheme (which automatically unpauses and refreshes your Google Drive library on launch):
+
+```yaml
+action: media_player.play_media
+target:
+  entity_id: media_player.apple_tv
+data:
+  media_content_type: url
+  media_content_id: "souvenirs://open"
+```
+
+### Example Automation — Start Souvenirs When Apple TV Sits Idle on the Home Screen
+
+> **Note on tvOS**: Recent tvOS versions (`26+` / `27+`) report `idle` when sitting on the Home Screen or when no media app is actively playing, and do not report a separate `"screensaver"` state over Companion/MRP. An idle-duration trigger while `app_id` is not already `com.guillemesmith.appletvsouvenirs` works reliably:
+
+```yaml
+alias: "Apple TV — Launch Souvenirs after 5 min idle"
+mode: single
+trigger:
+  - platform: state
+    entity_id: media_player.apple_tv
+    to: "idle"
+    for:
+      minutes: 5
+condition:
+  - condition: template
+    value_template: >
+      {{ state_attr('media_player.apple_tv', 'app_id') != 'com.guillemesmith.appletvsouvenirs' }}
+action:
+  - action: media_player.select_source
+    target:
+      entity_id: media_player.apple_tv
+    data:
+      source: "Apple TV Souvenirs"
+```
+
+You can also add a dashboard button calling `media_player.select_source` (or `souvenirs://open`) so anyone in your household can start the photo/video frame in one tap from Home Assistant.
+
+---
+
+## Legacy Bridge (`appletv_souvenirs/`)
+
+The legacy Raspberry Pi Home Assistant add-on and Windows scripts (`appletv_souvenirs/`) remain in this repository for archival/WebDAV/AirPlay (`/tv`) use, but they are **no longer needed** for the standalone Apple TV app.

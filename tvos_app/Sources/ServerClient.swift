@@ -20,7 +20,7 @@ final class ServerClient: ObservableObject {
     @Published var isMasterConfigured: Bool = false
     @Published var masterSetupCode: String? = nil
     @Published var isWebServerReady: Bool = false
-    @Published var webServerStatusText: String = "Démarrage du serveur Web..."
+    @Published var webServerErrorDetail: String? = nil
 
     var shareWebURL: String {
         localWebURL
@@ -94,6 +94,10 @@ final class ServerClient: ObservableObject {
         max(2, settings.photo_duration_sec)
     }
 
+    var isFrench: Bool {
+        settings.isFrench
+    }
+
     func loopbackMediaURL(for item: MediaItem) -> URL? {
         LocalWebServer.shared.loopbackMediaURL(for: item)
     }
@@ -146,9 +150,9 @@ final class ServerClient: ObservableObject {
         webServer.onSecurityStateChanged = { [weak self] in
             self?.refreshSecurityState()
         }
-        webServer.onServerStateChanged = { [weak self] isReady, statusText in
+        webServer.onServerStateChanged = { [weak self] isReady, errorDetail in
             self?.isWebServerReady = isReady
-            self?.webServerStatusText = statusText
+            self?.webServerErrorDetail = errorDetail
         }
         webServer.start()
         localWebURL = webServer.lanURL
@@ -256,6 +260,11 @@ final class ServerClient: ObservableObject {
 
     func toggleShowClock() {
         settings.show_clock.toggle()
+        persistSettings()
+    }
+
+    func toggleLanguage() {
+        settings.language = isFrench ? "en" : "fr"
         persistSettings()
     }
 
@@ -398,7 +407,9 @@ final class ServerClient: ObservableObject {
                 startBackgroundVideoWarmup()
             }
         } catch {
-            errorMessage = "Erreur Google Drive : \(error.localizedDescription)"
+            errorMessage = isFrench
+                ? "Erreur Google Drive : \(error.localizedDescription)"
+                : "Google Drive error: \(error.localizedDescription)"
         }
     }
 
