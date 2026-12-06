@@ -174,7 +174,10 @@ struct SlideshowView: View {
                 UIApplication.shared.isIdleTimerDisabled = true
                 client.start()
                 flashRemoteHint()
-            case .inactive, .background:
+            case .inactive:
+                UIApplication.shared.isIdleTimerDisabled = false
+                cancelSettingsAutoCloseTimer()
+            case .background:
                 UIApplication.shared.isIdleTimerDisabled = false
                 cancelSettingsAutoCloseTimer()
                 client.stop()
@@ -467,6 +470,14 @@ struct SlideshowView: View {
                         .font(.callout.monospaced())
                         .foregroundColor(.blue)
                         .multilineTextAlignment(.center)
+
+                    Label(
+                        client.webServerStatusText,
+                        systemImage: client.isWebServerReady ? "checkmark.circle.fill" : "exclamationmark.triangle.fill"
+                    )
+                    .font(.caption2)
+                    .foregroundColor(client.isWebServerReady ? .green : .orange)
+                    .multilineTextAlignment(.center)
 
                     if !client.isMasterConfigured, let setupCode = client.masterSetupCode {
                         VStack(spacing: 6) {

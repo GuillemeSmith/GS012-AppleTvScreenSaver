@@ -19,6 +19,8 @@ final class ServerClient: ObservableObject {
     @Published private(set) var directDriveToken: String?
     @Published var isMasterConfigured: Bool = false
     @Published var masterSetupCode: String? = nil
+    @Published var isWebServerReady: Bool = false
+    @Published var webServerStatusText: String = "Démarrage du serveur Web..."
 
     var shareWebURL: String {
         localWebURL
@@ -121,7 +123,7 @@ final class ServerClient: ObservableObject {
     }
 
     func start() {
-        stop()
+        stopSlideshowWork()
         let webServer = LocalWebServer.shared
         webServer.settingsProvider = { [weak self] in
             self?.settings ?? SlideshowSettings()
@@ -144,6 +146,10 @@ final class ServerClient: ObservableObject {
         webServer.onSecurityStateChanged = { [weak self] in
             self?.refreshSecurityState()
         }
+        webServer.onServerStateChanged = { [weak self] isReady, statusText in
+            self?.isWebServerReady = isReady
+            self?.webServerStatusText = statusText
+        }
         webServer.start()
         localWebURL = webServer.lanURL
         refreshSecurityState()
@@ -161,6 +167,10 @@ final class ServerClient: ObservableObject {
 
     func stop() {
         LocalWebServer.shared.stop()
+        stopSlideshowWork()
+    }
+
+    private func stopSlideshowWork() {
         syncTimer?.invalidate()
         syncTimer = nil
         transitionTask?.cancel()

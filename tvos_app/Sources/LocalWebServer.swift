@@ -5,15 +5,25 @@ import Network
 
 enum LANIPDetector {
     static func detectIPv4() -> String {
+        let interfaces = activeIPv4Interfaces()
+        if let preferred = interfaces.first(where: { $0.name == "en0" || $0.name == "en1" }) {
+            return preferred.ip
+        }
+        return interfaces.first?.ip ?? "127.0.0.1"
+    }
+
+    static func detectAllIPv4() -> Set<String> {
+        Set(activeIPv4Interfaces().map { $0.ip })
+    }
+
+    private static func activeIPv4Interfaces() -> [(name: String, ip: String)] {
         var ifaddr: UnsafeMutablePointer<ifaddrs>?
         guard getifaddrs(&ifaddr) == 0, let firstAddr = ifaddr else {
-            return "127.0.0.1"
+            return []
         }
         defer { freeifaddrs(ifaddr) }
 
-        var preferredIP: String?
-        var fallbackIP: String?
-
+        var results: [(name: String, ip: String)] = []
         var ptr: UnsafeMutablePointer<ifaddrs>? = firstAddr
         while let current = ptr {
             let interface = current.pointee
@@ -36,19 +46,13 @@ enum LANIPDetector {
                     let ip = String(cString: hostname)
                     if !ip.hasPrefix("127.") && !ip.hasPrefix("169.254.") {
                         let name = String(cString: interface.ifa_name)
-                        if name == "en0" || name == "en1" {
-                            preferredIP = ip
-                            break
-                        } else if fallbackIP == nil {
-                            fallbackIP = ip
-                        }
+                        results.append((name: name, ip: ip))
                     }
                 }
             }
             ptr = interface.ifa_next
         }
-
-        return preferredIP ?? fallbackIP ?? "127.0.0.1"
+        return results
     }
 }
 
@@ -510,6 +514,8 @@ final class LocalWebServer {
     let port: UInt16 = 8090
     private let queue = DispatchQueue(label: "com.guillemesmith.appletvsouvenirs.webserver", qos: .userInitiated)
     private var listener: NWListener?
+    private var shouldBeRunning = false
+    private var activeConnections: [ObjectIdentifier: NWConnection] = [:]
     private let masterAuth = MasterAuthManager()
     private let loopbackToken = SecurityCrypto.randomHex(32)
     private var activeProxies: [ObjectIdentifier: DriveStreamProxy] = [:]
@@ -520,6 +526,7 @@ final class LocalWebServer {
     @MainActor var onLibraryChanged: (@MainActor () -> Void)?
     @MainActor var onDriveConnectionChanged: (@MainActor (DriveStatusSnapshot) -> Void)?
     @MainActor var onSecurityStateChanged: (@MainActor () -> Void)?
+    @MainActor var onServerStateChanged: (@MainActor (_ isReady: Bool, _ statusText: String) -> Void)?
 
     var isMasterConfigured: Bool {
         masterAuth.isConfigured
@@ -552,9 +559,27 @@ final class LocalWebServer {
         return URL(string: "\(loopbackBaseURL)/media/\(encodedId)/\(encodedName)?lt=\(loopbackToken)")
     }
 
+    private func notifyServerState(ready: Bool, text: String) {
+        Task { @MainActor in
+            self.onServerStateChanged?(ready, text)
+        }
+    }
+
     func start() {
-        guard listener == nil else { return }
-        guard let nwPort = NWEndpoint.Port(rawValue: port) else { return }
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.shouldBeRunning = true
+            guard self.listener == nil else { return }
+            self.startListenerOnQueue()
+        }
+    }
+
+    private func startListenerOnQueue() {
+        guard shouldBeRunning, listener == nil else { return }
+        guard let nwPort = NWEndpoint.Port(rawValue: port) else {
+            notifyServerState(ready: false, text: "Port \(port) invalide")
+            return
+        }
         let params = NWParameters.tcp
         params.allowLocalEndpointReuse = true
 
@@ -563,32 +588,80 @@ final class LocalWebServer {
             newListener.newConnectionHandler = { [weak self] conn in
                 self?.handleNewConnection(conn)
             }
-            newListener.stateUpdateHandler = { [weak self] state in
-                if case .failed = state {
-                    self?.listener?.cancel()
-                    self?.listener = nil
+            newListener.stateUpdateHandler = { [weak self, weak newListener] state in
+                guard let self else { return }
+                switch state {
+                case .setup:
+                    self.notifyServerState(ready: false, text: "Démarrage du serveur Web...")
+                case .ready:
+                    self.notifyServerState(ready: true, text: "Serveur Web actif (port \(self.port))")
+                case .waiting(let err):
+                    self.notifyServerState(ready: false, text: "Serveur Web en attente : \(err.localizedDescription)")
+                case .failed(let err):
+                    self.notifyServerState(ready: false, text: "Redémarrage serveur Web (\(err.localizedDescription))")
+                    if let newListener, self.listener === newListener {
+                        self.listener = nil
+                    }
+                    newListener?.cancel()
+                    if self.shouldBeRunning {
+                        self.queue.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+                            guard let self, self.shouldBeRunning, self.listener == nil else { return }
+                            self.startListenerOnQueue()
+                        }
+                    }
+                case .cancelled:
+                    if let newListener, self.listener === newListener {
+                        self.listener = nil
+                    }
+                    if self.shouldBeRunning {
+                        self.queue.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+                            guard let self, self.shouldBeRunning, self.listener == nil else { return }
+                            self.startListenerOnQueue()
+                        }
+                    } else {
+                        self.notifyServerState(ready: false, text: "Serveur Web arrêté")
+                    }
+                @unknown default:
+                    break
                 }
             }
-            newListener.start(queue: queue)
             self.listener = newListener
+            newListener.start(queue: queue)
         } catch {
             listener = nil
+            notifyServerState(ready: false, text: "Erreur port \(port) : \(error.localizedDescription)")
+            if shouldBeRunning {
+                queue.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+                    guard let self, self.shouldBeRunning, self.listener == nil else { return }
+                    self.startListenerOnQueue()
+                }
+            }
         }
     }
 
     func stop() {
-        listener?.cancel()
-        listener = nil
-        proxyLock.lock()
-        let proxies = Array(activeProxies.values)
-        activeProxies.removeAll()
-        proxyLock.unlock()
-        for proxy in proxies {
-            proxy.cancel()
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.shouldBeRunning = false
+            let conns = Array(self.activeConnections.values)
+            self.activeConnections.removeAll()
+            for conn in conns {
+                conn.cancel()
+            }
+            self.proxyLock.lock()
+            let proxies = Array(self.activeProxies.values)
+            self.activeProxies.removeAll()
+            self.proxyLock.unlock()
+            for proxy in proxies {
+                proxy.cancel()
+            }
+            self.listener?.cancel()
+            self.listener = nil
         }
     }
 
     private func handleNewConnection(_ conn: NWConnection) {
+        let connKey = ObjectIdentifier(conn)
         let clientIP = Self.extractIPString(from: conn.endpoint)
         guard Self.isLocalNetworkEndpoint(conn.endpoint) else {
             conn.start(queue: queue)
@@ -597,11 +670,14 @@ final class LocalWebServer {
             return
         }
 
+        activeConnections[connKey] = conn
         conn.stateUpdateHandler = { [weak self] state in
-            if case .cancelled = state {
+            switch state {
+            case .cancelled, .failed:
+                self?.activeConnections.removeValue(forKey: connKey)
                 self?.cancelProxies(for: conn)
-            } else if case .failed = state {
-                self?.cancelProxies(for: conn)
+            default:
+                break
             }
         }
         conn.start(queue: queue)
@@ -1442,8 +1518,10 @@ final class LocalWebServer {
         let lower = hostValue.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !lower.isEmpty else { return false }
 
-        let lanIP = LANIPDetector.detectIPv4()
-        let allowedHosts: Set<String> = ["localhost", "127.0.0.1", "[::1]", "::1", lanIP.lowercased()]
+        var allowedHosts: Set<String> = ["localhost", "127.0.0.1", "[::1]", "::1"]
+        for ip in LANIPDetector.detectAllIPv4() {
+            allowedHosts.insert(ip.lowercased())
+        }
 
         if allowedHosts.contains(lower) { return true }
         for base in allowedHosts where lower == "\(base):\(port)" {
