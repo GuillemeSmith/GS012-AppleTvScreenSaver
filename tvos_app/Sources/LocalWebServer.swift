@@ -60,6 +60,11 @@ private struct MasterAuthConfig: Codable {
     var allowGuestUpload: Bool = false
 }
 
+private enum MasterAuthResult {
+    case success(String)
+    case failure(String)
+}
+
 private final class MasterAuthManager {
     static let cookieName = "atv_session"
     private static let keychainAccount = "master_auth_v1"
@@ -124,7 +129,7 @@ private final class MasterAuthManager {
         lock.unlock()
     }
 
-    func setupMaster(code: String, newPassword: String) -> Result<String, String> {
+    func setupMaster(code: String, newPassword: String) -> MasterAuthResult {
         let normalizedCode = code.trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: " ", with: "")
         let trimmedPass = newPassword.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -167,7 +172,7 @@ private final class MasterAuthManager {
         return SecurityCrypto.constantTimeEqual(candidate, expected)
     }
 
-    func changeMasterPassword(current: String, newPassword: String) -> Result<String, String> {
+    func changeMasterPassword(current: String, newPassword: String) -> MasterAuthResult {
         let trimmedNew = newPassword.trimmingCharacters(in: .whitespacesAndNewlines)
         guard (6...64).contains(trimmedNew.count) else {
             return .failure("Le nouveau mot de passe Maître doit contenir entre 6 et 64 caractères.")
@@ -1000,7 +1005,7 @@ final class LocalWebServer {
                 let connected = await GoogleDriveClient.shared.isConnected()
                 if !connected {
                     self.sendJSON(conn: conn, status: 200, payload: [
-                        "items": [],
+                        "items": [[String: Any]](),
                         "total_count": 0,
                         "total_size": 0,
                         "gdrive_connected": false,
