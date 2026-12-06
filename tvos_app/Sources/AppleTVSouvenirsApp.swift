@@ -14,14 +14,12 @@ struct AppleTVSouvenirsApp: App {
         WindowGroup {
             SlideshowView()
                 .environmentObject(client)
-                .onOpenURL { url in
-                    // Optional deep-link override: souvenirs://set-server?url=http://192.168.1.50:8090
-                    if let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
-                       let serverParam = components.queryItems?.first(where: { $0.name == "url" })?.value,
-                       !serverParam.isEmpty {
-                        client.serverURL = serverParam
-                        client.reconnect()
+                .onOpenURL { _ in
+                    // Deep-link launch (e.g. souvenirs://open from Home Assistant)
+                    if client.isPaused {
+                        client.togglePause()
                     }
+                    client.refreshLibraryNow()
                 }
         }
     }

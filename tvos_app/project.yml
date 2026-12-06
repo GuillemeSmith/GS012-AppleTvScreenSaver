@@ -14,8 +14,8 @@ targets:
     settings:
       base:
         INFOPLIST_FILE: Info.plist
-        MARKETING_VERSION: "1.9.0"
-        CURRENT_PROJECT_VERSION: "11"
+        MARKETING_VERSION: "2.1.0"
+        CURRENT_PROJECT_VERSION: "13"
         PRODUCT_BUNDLE_IDENTIFIER: com.guillemesmith.appletvsouvenirs
         PRODUCT_NAME: AppleTVSouvenirs
         SWIFT_VERSION: "5.9"

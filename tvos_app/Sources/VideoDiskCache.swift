@@ -111,9 +111,9 @@ actor VideoDiskCache {
 
     func prefetch(
         item: MediaItem,
-        remoteURL: URL,
+        remoteURL: URL? = nil,
         directDriveToken: String? = nil,
-        allowServerFallback: Bool = true
+        allowServerFallback: Bool = false
     ) async -> URL? {
         guard item.size > 0, item.size <= Self.maxCachedFileBytes else {
             return nil
@@ -132,7 +132,7 @@ actor VideoDiskCache {
         let destURL = targetFileURL(itemId: item.id, fileName: item.name)
         let dirURL = cacheDir
         let expectedSize = item.size
-        let canUseServerFallback = allowServerFallback || directDriveToken == nil
+        let canUseServerFallback = (allowServerFallback || directDriveToken == nil) && remoteURL != nil
 
         let task = Task<URL?, Never>(priority: .utility) {
             let fm = FileManager.default
@@ -151,8 +151,8 @@ actor VideoDiskCache {
                     }
                 }
 
-                if downloadedTempURL == nil && canUseServerFallback {
-                    var req = URLRequest(url: remoteURL)
+                if downloadedTempURL == nil, canUseServerFallback, let fallbackURL = remoteURL {
+                    var req = URLRequest(url: fallbackURL)
                     req.timeoutInterval = 120
                     let (tmp, resp) = try await URLSession.shared.download(for: req)
                     if let http = resp as? HTTPURLResponse, http.statusCode == 200 {

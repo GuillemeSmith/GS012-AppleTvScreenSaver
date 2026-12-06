@@ -46,7 +46,7 @@ struct MediaItem: Identifiable, Codable, Hashable {
     }
 }
 
-struct SlideshowSettings: Codable {
+struct SlideshowSettings: Codable, Equatable {
     var photo_duration_sec: Int = 8
     var shuffle: Bool = true
     var mute_videos: Bool = false
@@ -55,18 +55,15 @@ struct SlideshowSettings: Codable {
     var layout_mode: String = "mosaic"
 }
 
-struct StatusResponse: Codable {
-    let lan_url: String?
-    let storage_mode: String?
-    let authenticated: Bool?
-    let require_pin_for_read: Bool?
-    let gdrive_direct_token: String?
-    let slideshow: SlideshowSettings?
-}
-
-struct MediaListResponse: Codable {
-    let items: [MediaItem]
-    let total_count: Int?
+struct DriveStatusSnapshot: Equatable {
+    var connected: Bool = false
+    var folderName: String = "AppleTV-Souvenirs"
+    var folderId: String = ""
+    var folderURL: String = ""
+    var clientId: String = ""
+    var hasClientSecret: Bool = false
+    var scopeMode: String = "full"
+    var needsReauth: Bool = false
 }
 
 enum TileLayoutKind: String, Equatable {

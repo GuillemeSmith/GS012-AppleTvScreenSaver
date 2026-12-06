@@ -24,13 +24,15 @@ private enum QRCodeRenderer {
 }
 
 private enum SettingsFocus: Hashable {
-    case serverField
     case layout
     case mute
     case pause
+    case duration
+    case shuffle
+    case clock
     case refreshDrive
-    case save
     case next
+    case driveConnection
     case close
 }
 
@@ -39,25 +41,36 @@ struct SlideshowView: View {
     @Environment(\.scenePhase) private var scenePhase
 
     @State private var showOverlay = false
-    @State private var serverInput = ""
-    @State private var pinInput = ""
+    @State private var showConnectionPage = false
+    @State private var showManualForm = false
+    @State private var confirmResetMaster = false
+    @State private var manualClientId = ""
+    @State private var manualClientSecret = ""
+    @State private var manualFolderName = "AppleTV-Souvenirs"
+    @State private var manualAuthCode = ""
+    @State private var manualAuthURL = ""
+    @State private var manualAuthError: String?
+    @State private var isManualBusy = false
     @State private var now = Date()
     @State private var showRemoteHint = false
     @State private var hintTask: Task<Void, Never>?
     @State private var settingsAutoCloseTask: Task<Void, Never>?
-    @State private var isEditingServerField = false
     @State private var settingsQRImage: UIImage?
     @FocusState private var focusedSetting: SettingsFocus?
 
     private let clockTimer = Timer.publish(every: 10, on: .main, in: .common).autoconnect()
+
+    private var showingConnectionScreen: Bool {
+        !client.driveStatus.connected || showConnectionPage
+    }
 
     var body: some View {
         ZStack {
             Color(red: 0.02, green: 0.03, blue: 0.05)
                 .ignoresSafeArea()
 
-            if client.needsPinAuth {
-                pinPromptView
+            if showingConnectionScreen {
+                driveConnectionView
             } else if client.activeSlide != nil {
                 ZStack {
                     if let slideA = client.deckA, !slideA.tiles.isEmpty {
@@ -80,7 +93,7 @@ struct SlideshowView: View {
                 emptyOrErrorView
             }
 
-            if client.settings.show_clock && client.activeSlide != nil && !client.needsPinAuth {
+            if client.settings.show_clock && client.activeSlide != nil && !showingConnectionScreen {
                 VStack {
                     Spacer()
                     HStack {
@@ -105,7 +118,7 @@ struct SlideshowView: View {
                 .allowsHitTesting(false)
             }
 
-            if client.isPaused && !showOverlay {
+            if client.isPaused && !showOverlay && !showingConnectionScreen {
                 VStack {
                     HStack {
                         Spacer()
@@ -121,10 +134,9 @@ struct SlideshowView: View {
                 .allowsHitTesting(false)
             }
 
-            if !showOverlay && !client.needsPinAuth && client.activeSlide != nil {
+            if !showOverlay && !showingConnectionScreen && client.activeSlide != nil {
                 RemoteInputCatcher(
                     onOpenSettings: {
-                        serverInput = client.serverURL
                         showOverlay = true
                     },
                     onTogglePause: {
@@ -137,7 +149,7 @@ struct SlideshowView: View {
                 .ignoresSafeArea()
             }
 
-            if showOverlay {
+            if showOverlay && !showingConnectionScreen {
                 settingsOverlay
             }
         }
@@ -146,8 +158,8 @@ struct SlideshowView: View {
         }
         .onAppear {
             UIApplication.shared.isIdleTimerDisabled = true
-            serverInput = client.serverURL
             client.start()
+            settingsQRImage = QRCodeRenderer.makeImage(from: client.localWebURL)
             flashRemoteHint()
         }
         .onDisappear {
@@ -173,19 +185,29 @@ struct SlideshowView: View {
         .onChange(of: showOverlay) { open in
             if !open {
                 cancelSettingsAutoCloseTimer()
-                isEditingServerField = false
+            }
+        }
+        .onChange(of: client.localWebURL) { newURL in
+            settingsQRImage = QRCodeRenderer.makeImage(from: newURL)
+        }
+        .onChange(of: client.driveStatus.connected) { connected in
+            if connected {
+                showManualForm = false
+                manualAuthURL = ""
+                manualAuthCode = ""
+                manualAuthError = nil
             }
         }
     }
 
     private func resetSettingsAutoCloseTimer() {
         settingsAutoCloseTask?.cancel()
-        guard showOverlay, !isEditingServerField else { return }
+        guard showOverlay else { return }
         settingsAutoCloseTask = Task {
             try? await Task.sleep(nanoseconds: 10_000_000_000)
             guard !Task.isCancelled else { return }
             await MainActor.run {
-                if showOverlay && !isEditingServerField {
+                if showOverlay {
                     showOverlay = false
                 }
             }
@@ -221,60 +243,279 @@ struct SlideshowView: View {
     }
 
     private var emptyOrErrorView: some View {
-        VStack(spacing: 24) {
-            if client.isLoading {
-                ProgressView("Connexion au serveur Souvenirs...")
-                    .font(.title3)
-            } else {
-                Image(systemName: "photo.on.rectangle.angled")
-                    .font(.system(size: 64))
-                    .foregroundColor(.blue)
-                Text("Apple TV Souvenirs")
-                    .font(.title2.bold())
-                Text(client.errorMessage ?? "Aucun média trouvé sur le serveur.")
-                    .foregroundColor(.secondary)
-                    .multilineTextAlignment(.center)
-                    .frame(maxWidth: 700)
-                HStack(spacing: 20) {
-                    Button("Réessayer") {
-                        client.reconnect()
+        HStack(alignment: .center, spacing: 44) {
+            VStack(spacing: 22) {
+                if client.isLoading {
+                    ProgressView("Chargement depuis Google Drive...")
+                        .font(.title3)
+                } else {
+                    Image(systemName: "photo.on.rectangle.angled")
+                        .font(.system(size: 64))
+                        .foregroundColor(.blue)
+                    Text("Apple TV Souvenirs")
+                        .font(.title2.bold())
+                    Text(client.errorMessage ?? "Aucun média trouvé dans le dossier « \(client.driveStatus.folderName) ».")
+                        .foregroundColor(.secondary)
+                        .multilineTextAlignment(.center)
+                        .frame(maxWidth: 620)
+                    HStack(spacing: 20) {
+                        Button("Réessayer") {
+                            client.reconnect()
+                        }
+                        Button("Connexion Google Drive") {
+                            showConnectionPage = true
+                        }
                     }
-                    Button("Configurer le serveur") {
-                        serverInput = client.serverURL
-                        showOverlay = true
-                    }
+                }
+            }
+
+            if !client.isLoading, let qr = settingsQRImage ?? QRCodeRenderer.makeImage(from: client.localWebURL) {
+                VStack(spacing: 12) {
+                    Image(uiImage: qr)
+                        .interpolation(.none)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: 210, height: 210)
+                        .padding(14)
+                        .background(Color.white, in: RoundedRectangle(cornerRadius: 16))
+                    Text("Ajouter des photos / vidéos")
+                        .font(.headline)
+                    Text(client.localWebURL)
+                        .font(.caption2.monospaced())
+                        .foregroundColor(.secondary)
                 }
             }
         }
         .padding(40)
     }
 
-    private var pinPromptView: some View {
-        VStack(spacing: 24) {
-            Image(systemName: "lock.shield")
-                .font(.system(size: 56))
-                .foregroundColor(.blue)
-            Text("Serveur protégé par PIN")
-                .font(.title2.bold())
-            if let err = client.errorMessage {
-                Text(err)
-                    .foregroundColor(.red)
-            }
-            SecureField("Code PIN", text: $pinInput)
-                .frame(maxWidth: 360)
-            HStack(spacing: 20) {
-                Button("Déverrouiller") {
-                    Task {
-                        _ = await client.loginWithPin(pinInput)
+    private var driveConnectionView: some View {
+        ScrollView {
+            HStack(alignment: .center, spacing: 44) {
+                VStack(alignment: .leading, spacing: 20) {
+                    HStack(spacing: 14) {
+                        Image(systemName: "icloud.fill")
+                            .font(.system(size: 42))
+                            .foregroundColor(.blue)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("Connexion Google Drive")
+                                .font(.title2.bold())
+                            Text("100 % autonome sur Apple TV — sans Raspberry Pi")
+                                .font(.subheadline)
+                                .foregroundColor(.secondary)
+                        }
+                    }
+
+                    if client.driveStatus.connected {
+                        Label(
+                            "Connecté au dossier « \(client.driveStatus.folderName) »",
+                            systemImage: "checkmark.circle.fill"
+                        )
+                        .font(.headline)
+                        .foregroundColor(.green)
+                    } else {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text("1. Scannez le code QR avec votre téléphone (même Wi-Fi) ou ouvrez l'adresse ci-contre.")
+                            Text("2. Suivez le guide rapide pour coller votre Client ID & Secret Google Drive.")
+                            Text("3. L'Apple TV synchronisera automatiquement vos photos et vidéos !")
+                        }
+                        .font(.callout)
+                        .foregroundColor(.secondary)
+                    }
+
+                    if let err = manualAuthError ?? client.errorMessage {
+                        Text(err)
+                            .font(.footnote)
+                            .foregroundColor(.red)
+                    }
+
+                    HStack(spacing: 16) {
+                        if client.driveStatus.connected {
+                            Button("Retour au diaporama") {
+                                confirmResetMaster = false
+                                showConnectionPage = false
+                            }
+                            Button("↻ Actualiser Drive") {
+                                confirmResetMaster = false
+                                client.reconnect()
+                                showConnectionPage = false
+                            }
+                            Button("Déconnecter Google Drive") {
+                                Task {
+                                    confirmResetMaster = false
+                                    await client.disconnectDrive()
+                                    showConnectionPage = false
+                                }
+                            }
+                        } else {
+                            Button("↻ Vérifier la connexion") {
+                                client.reconnect()
+                            }
+                            Button(showManualForm ? "Masquer la saisie TV" : "Saisir sur l'Apple TV") {
+                                if showManualForm {
+                                    manualClientId = ""
+                                    manualClientSecret = ""
+                                    manualAuthCode = ""
+                                    manualAuthURL = ""
+                                    manualAuthError = nil
+                                }
+                                showManualForm.toggle()
+                            }
+                        }
+                    }
+
+                    if client.isMasterConfigured {
+                        HStack(spacing: 14) {
+                            Label("Accès Web protégé par mot de passe Maître", systemImage: "lock.shield.fill")
+                                .font(.footnote)
+                                .foregroundColor(.green)
+                            if confirmResetMaster {
+                                Button("Confirmer la réinitialisation") {
+                                    client.resetMasterAccess()
+                                    confirmResetMaster = false
+                                }
+                                Button("Annuler") {
+                                    confirmResetMaster = false
+                                }
+                            } else {
+                                Button("🔑 Réinitialiser l'accès Maître") {
+                                    confirmResetMaster = true
+                                }
+                            }
+                        }
+                    }
+
+                    if showManualForm && !client.driveStatus.connected {
+                        VStack(alignment: .leading, spacing: 12) {
+                            TextField("Client ID Google", text: $manualClientId)
+                                .frame(width: 680)
+                            SecureField("Client Secret Google", text: $manualClientSecret)
+                                .frame(width: 680)
+                            TextField("Nom ou URL du dossier Google Drive", text: $manualFolderName)
+                                .frame(width: 680)
+                            HStack(spacing: 14) {
+                                Button(isManualBusy ? "Génération..." : "1. Générer le lien Google") {
+                                    Task {
+                                        isManualBusy = true
+                                        manualAuthError = nil
+                                        defer { isManualBusy = false }
+                                        do {
+                                            manualAuthURL = try await client.startManualDriveAuth(
+                                                clientId: manualClientId,
+                                                clientSecret: manualClientSecret,
+                                                folderName: manualFolderName
+                                            )
+                                        } catch {
+                                            manualAuthError = error.localizedDescription
+                                        }
+                                    }
+                                }
+                                .disabled(isManualBusy)
+                            }
+                            if !manualAuthURL.isEmpty {
+                                Text("Ouvrez ce lien sur téléphone/PC ou utilisez plutôt la page Web QR :")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                                Text(manualAuthURL)
+                                    .font(.caption2.monospaced())
+                                    .foregroundColor(.blue)
+                                    .lineLimit(3)
+                                    .frame(maxWidth: 680, alignment: .leading)
+                                TextField("2. Collez l'URL localhost ou le code Google", text: $manualAuthCode)
+                                    .frame(width: 680)
+                                Button(isManualBusy ? "Validation..." : "Valider le code Google") {
+                                    Task {
+                                        isManualBusy = true
+                                        manualAuthError = nil
+                                        defer { isManualBusy = false }
+                                        do {
+                                            try await client.completeManualDriveAuth(codeOrURL: manualAuthCode)
+                                            manualClientId = ""
+                                            manualClientSecret = ""
+                                            manualAuthCode = ""
+                                            manualAuthURL = ""
+                                            showConnectionPage = false
+                                        } catch {
+                                            manualAuthError = error.localizedDescription
+                                        }
+                                    }
+                                }
+                                .disabled(isManualBusy || manualAuthCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                            }
+                        }
+                        .padding(.top, 8)
                     }
                 }
-                Button("Changer l'adresse serveur") {
-                    serverInput = client.serverURL
-                    showOverlay = true
+                .frame(maxWidth: 740, alignment: .leading)
+
+                VStack(spacing: 14) {
+                    if let qr = settingsQRImage ?? QRCodeRenderer.makeImage(from: client.localWebURL) {
+                        Image(uiImage: qr)
+                            .interpolation(.none)
+                            .resizable()
+                            .scaledToFit()
+                            .frame(width: 250, height: 250)
+                            .padding(16)
+                            .background(Color.white, in: RoundedRectangle(cornerRadius: 18))
+                    }
+                    Text("Scanner avec votre téléphone")
+                        .font(.headline)
+                    Text("Connectez Drive & envoyez vos médias")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                    Text(client.localWebURL)
+                        .font(.callout.monospaced())
+                        .foregroundColor(.blue)
+                        .multilineTextAlignment(.center)
+
+                    if !client.isMasterConfigured, let setupCode = client.masterSetupCode {
+                        VStack(spacing: 6) {
+                            Text("Code d'activation Maître (usage unique)")
+                                .font(.caption.bold())
+                                .foregroundColor(.yellow)
+                            Text(formattedSetupCode(setupCode))
+                                .font(.system(size: 30, weight: .bold, design: .monospaced))
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 18)
+                                .padding(.vertical, 8)
+                                .background(Color.blue.opacity(0.28), in: RoundedRectangle(cornerRadius: 12))
+                            Text("Saisissez ce code sur votre téléphone pour définir votre mot de passe Maître.")
+                                .font(.caption2)
+                                .foregroundColor(.secondary)
+                                .multilineTextAlignment(.center)
+                                .frame(maxWidth: 270)
+                        }
+                        .padding(.top, 6)
+                    }
                 }
             }
+            .padding(44)
+            .background(Color(red: 0.09, green: 0.12, blue: 0.18), in: RoundedRectangle(cornerRadius: 28))
+            .overlay(
+                RoundedRectangle(cornerRadius: 28)
+                    .stroke(Color.white.opacity(0.15), lineWidth: 1)
+            )
+            .padding(40)
         }
-        .padding(40)
+        .onDisappear {
+            confirmResetMaster = false
+            manualClientId = ""
+            manualClientSecret = ""
+            manualAuthCode = ""
+            manualAuthURL = ""
+            manualAuthError = nil
+        }
+        .onExitCommand {
+            if client.driveStatus.connected {
+                confirmResetMaster = false
+                showConnectionPage = false
+            }
+        }
+    }
+
+    private func formattedSetupCode(_ code: String) -> String {
+        guard code.count == 6 else { return code }
+        return "\(code.prefix(3)) \(code.suffix(3))"
     }
 
     private var settingsOverlay: some View {
@@ -283,20 +524,16 @@ struct SlideshowView: View {
                 .ignoresSafeArea()
 
             HStack(alignment: .center, spacing: 36) {
-                VStack(spacing: 22) {
-                    Text("Apple TV Souvenirs — Réglages")
-                        .font(.title2.bold())
-
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("Adresse du serveur Home Assistant")
-                            .font(.headline)
+                VStack(spacing: 20) {
+                    VStack(spacing: 4) {
+                        Text("Apple TV Souvenirs — Réglages")
+                            .font(.title2.bold())
+                        Text("☁️ Google Drive : \(client.driveStatus.folderName)")
+                            .font(.subheadline)
                             .foregroundColor(.secondary)
-                        TextField("http://homeassistant.local:8090", text: $serverInput)
-                            .frame(width: 680)
-                            .focused($focusedSetting, equals: .serverField)
                     }
 
-                    HStack(spacing: 16) {
+                    HStack(spacing: 14) {
                         Button(client.effectiveLayoutMode == "single" ? "Mode : Solo" : "Mode : Mosaïque") {
                             client.toggleLayoutMode()
                             resetSettingsAutoCloseTimer()
@@ -315,26 +552,45 @@ struct SlideshowView: View {
                         }
                         .focused($focusedSetting, equals: .pause)
 
+                        Button("Durée : \(client.effectivePhotoDurationSec)s") {
+                            client.cyclePhotoDuration()
+                            resetSettingsAutoCloseTimer()
+                        }
+                        .focused($focusedSetting, equals: .duration)
+                    }
+
+                    HStack(spacing: 14) {
+                        Button(client.settings.shuffle ? "Aléatoire : Oui" : "Aléatoire : Non") {
+                            client.toggleShuffle()
+                            resetSettingsAutoCloseTimer()
+                        }
+                        .focused($focusedSetting, equals: .shuffle)
+
+                        Button(client.settings.show_clock ? "Horloge : Oui" : "Horloge : Non") {
+                            client.toggleShowClock()
+                            resetSettingsAutoCloseTimer()
+                        }
+                        .focused($focusedSetting, equals: .clock)
+
                         Button("↻ Actualiser Drive") {
                             client.refreshLibraryNow()
                             showOverlay = false
                         }
                         .focused($focusedSetting, equals: .refreshDrive)
-                    }
-
-                    HStack(spacing: 18) {
-                        Button("Enregistrer & Reconnecter") {
-                            client.serverURL = serverInput
-                            showOverlay = false
-                            client.reconnect()
-                        }
-                        .focused($focusedSetting, equals: .save)
 
                         Button("Suivant ⏭") {
                             showOverlay = false
                             client.showStep(1)
                         }
                         .focused($focusedSetting, equals: .next)
+                    }
+
+                    HStack(spacing: 16) {
+                        Button("☁️ Connexion Google Drive") {
+                            showOverlay = false
+                            showConnectionPage = true
+                        }
+                        .focused($focusedSetting, equals: .driveConnection)
 
                         Button("Fermer") {
                             showOverlay = false
@@ -342,14 +598,14 @@ struct SlideshowView: View {
                         .focused($focusedSetting, equals: .close)
                     }
 
-                    Text("Clic central = Réglages • Gauche/Droite = Précédent/Suivant • Play/Pause = Pause • Menu/Retour = Quitter l'app")
+                    Text("Clic central = Réglages • Gauche/Droite = Précédent/Suivant • Play/Pause = Pause • Menu/Retour = Quitter")
                         .font(.footnote)
                         .foregroundColor(.secondary)
                         .multilineTextAlignment(.center)
                 }
 
                 VStack(spacing: 12) {
-                    if let qr = settingsQRImage {
+                    if let qr = settingsQRImage ?? QRCodeRenderer.makeImage(from: client.localWebURL) {
                         Image(uiImage: qr)
                             .interpolation(.none)
                             .resizable()
@@ -358,17 +614,26 @@ struct SlideshowView: View {
                             .padding(14)
                             .background(Color.white, in: RoundedRectangle(cornerRadius: 16))
                     }
-                    Text("Ajouter des médias")
+                    Text("Ajouter des médias / Réglages")
                         .font(.headline)
                     Text("Scannez sur le même Wi-Fi")
                         .font(.caption)
                         .foregroundColor(.secondary)
-                    Text(client.shareWebURL)
+                    Text(client.localWebURL)
                         .font(.caption2.monospaced())
                         .foregroundColor(.secondary)
                         .lineLimit(2)
                         .multilineTextAlignment(.center)
                         .frame(maxWidth: 250)
+                    if !client.isMasterConfigured, let setupCode = client.masterSetupCode {
+                        Text("Code Maître : \(formattedSetupCode(setupCode))")
+                            .font(.caption.bold().monospaced())
+                            .foregroundColor(.yellow)
+                    } else {
+                        Text("🔒 Accès Maître requis")
+                            .font(.caption2)
+                            .foregroundColor(.green)
+                    }
                 }
             }
             .padding(40)
@@ -379,30 +644,16 @@ struct SlideshowView: View {
             )
         }
         .onAppear {
-            settingsQRImage = QRCodeRenderer.makeImage(from: client.shareWebURL)
+            settingsQRImage = QRCodeRenderer.makeImage(from: client.localWebURL)
             resetSettingsAutoCloseTimer()
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-                focusedSetting = client.activeSlide == nil ? .save : .close
+                focusedSetting = .close
             }
         }
         .onDisappear {
             cancelSettingsAutoCloseTimer()
         }
         .onChange(of: focusedSetting) { _ in
-            resetSettingsAutoCloseTimer()
-        }
-        .onChange(of: serverInput) { _ in
-            resetSettingsAutoCloseTimer()
-        }
-        .onChange(of: client.shareWebURL) { newURL in
-            settingsQRImage = QRCodeRenderer.makeImage(from: newURL)
-        }
-        .onReceive(NotificationCenter.default.publisher(for: UITextField.textDidBeginEditingNotification)) { _ in
-            isEditingServerField = true
-            cancelSettingsAutoCloseTimer()
-        }
-        .onReceive(NotificationCenter.default.publisher(for: UITextField.textDidEndEditingNotification)) { _ in
-            isEditingServerField = false
             resetSettingsAutoCloseTimer()
         }
         .onExitCommand {
@@ -529,12 +780,12 @@ private struct SlideCanvasView: View {
 
     @ViewBuilder
     private func tileView(item: MediaItem, index: Int, isHero: Bool) -> some View {
-        let url = client.mediaURL(for: item)
-        if item.isVideo, let videoURL = url {
+        let loopbackURL = client.loopbackMediaURL(for: item)
+        if item.isVideo, let videoURL = loopbackURL {
             VideoTileBoxView(
                 item: item,
                 videoURL: videoURL,
-                thumbURL: client.thumbURL(for: item),
+                thumbURL: nil,
                 directDriveToken: client.activeDirectDriveToken,
                 slideId: slide.id,
                 isHero: isHero,
@@ -559,8 +810,8 @@ private struct SlideCanvasView: View {
         } else {
             PhotoTileView(
                 item: item,
-                url: url,
-                fallbackThumbURL: client.thumbURL(for: item, size: 2048),
+                url: nil,
+                fallbackThumbURL: nil,
                 directDriveToken: client.activeDirectDriveToken,
                 isHero: isHero,
                 kenBurnsSeed: slide.variantSeed + index,

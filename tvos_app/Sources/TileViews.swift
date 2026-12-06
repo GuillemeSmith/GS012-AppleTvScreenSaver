@@ -60,10 +60,12 @@ final class ImageMemoryCache {
 
     @discardableResult
     func prefetch(
-        url: URL?,
+        url: URL? = nil,
         cacheKey: String,
         directDriveFileId: String? = nil,
         directDriveToken: String? = nil,
+        driveThumbnailItemId: String? = nil,
+        driveThumbnailSize: Int = 480,
         fallbackThumbURL: URL? = nil
     ) async -> UIImage? {
         if let existing = get(cacheKey) {
@@ -84,10 +86,14 @@ final class ImageMemoryCache {
         }
 
         var rawData: Data?
-        if let fileId = directDriveFileId,
-           let token = directDriveToken,
-           !cacheKey.hasPrefix("thumb:"),
-           let directReq = DirectDriveSession.directDriveMediaRequest(fileId: fileId, token: token, timeout: 30) {
+        if cacheKey.hasPrefix("thumb:"), let thumbId = driveThumbnailItemId {
+            if let (thumbBytes, _) = await GoogleDriveClient.shared.fetchThumbnail(itemId: thumbId, size: driveThumbnailSize) {
+                rawData = thumbBytes
+            }
+        } else if let fileId = directDriveFileId,
+                  let token = directDriveToken,
+                  !cacheKey.hasPrefix("thumb:"),
+                  let directReq = DirectDriveSession.directDriveMediaRequest(fileId: fileId, token: token, timeout: 30) {
             if let (data, resp) = try? await DirectDriveSession.shared.session.data(for: directReq),
                let http = resp as? HTTPURLResponse,
                http.statusCode == 200,
@@ -110,6 +116,13 @@ final class ImageMemoryCache {
         var prepared: UIImage?
         if let data = rawData {
             prepared = await Self.decodeAndPersist(data: data, to: localDiskURL, dirURL: dirURL, maxBytes: maxBytes)
+        }
+
+        if prepared == nil, !cacheKey.hasPrefix("thumb:"), let thumbId = driveThumbnailItemId {
+            if let (thumbData, _) = await GoogleDriveClient.shared.fetchThumbnail(itemId: thumbId, size: 2048),
+               !thumbData.isEmpty {
+                prepared = await Self.decodeAndPersist(data: thumbData, to: localDiskURL, dirURL: dirURL, maxBytes: maxBytes)
+            }
         }
 
         if prepared == nil, let fallbackURL = fallbackThumbURL, fallbackURL != url {
@@ -358,6 +371,8 @@ struct PhotoTileView: View {
                 cacheKey: targetId,
                 directDriveFileId: directDriveToken != nil ? targetId : nil,
                 directDriveToken: directDriveToken,
+                driveThumbnailItemId: targetId,
+                driveThumbnailSize: 2048,
                 fallbackThumbURL: fallbackThumbURL
             )
         }
@@ -534,7 +549,12 @@ struct VideoTileBoxView: View {
         }
         .task(id: item.id) {
             if posterImage == nil,
-               let loaded = await ImageMemoryCache.shared.prefetch(url: thumbURL, cacheKey: "thumb:\(item.id)") {
+               let loaded = await ImageMemoryCache.shared.prefetch(
+                   url: thumbURL,
+                   cacheKey: "thumb:\(item.id)",
+                   driveThumbnailItemId: item.id,
+                   driveThumbnailSize: 480
+               ) {
                 await MainActor.run {
                     posterImage = loaded
                 }

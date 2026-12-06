@@ -3,33 +3,44 @@ import SwiftUI
 
 @MainActor
 final class ServerClient: ObservableObject {
-    @AppStorage("server_url") var serverURL: String = "http://homeassistant.local:8090"
-    @AppStorage("local_layout_override") var localLayoutOverride: String = ""
+    private static let settingsDefaultsKey = "souvenirs_slideshow_settings_v1"
 
     @Published var items: [MediaItem] = []
-    @Published var settings = SlideshowSettings()
+    @Published var settings: SlideshowSettings
+    @Published var driveStatus = DriveStatusSnapshot()
+    @Published var localWebURL: String = "http://127.0.0.1:8090"
     @Published var deckA: SlideDescriptor?
     @Published var deckB: SlideDescriptor?
     @Published var activeDeckIsA: Bool = true
     @Published var topDeckOpacity: Double = 1.0
     @Published var isLoading = false
-    @Published var needsPinAuth = false
     @Published var errorMessage: String?
     @Published var isPaused = false
-    @Published var localMuteOverride: Bool?
-    @Published var storageMode: String = "gdrive"
     @Published private(set) var directDriveToken: String?
-    @Published var lanURL: String?
+    @Published var isMasterConfigured: Bool = false
+    @Published var masterSetupCode: String? = nil
 
     var shareWebURL: String {
-        if let lan = lanURL, !lan.isEmpty {
-            return lan
-        }
-        return normalizedBaseURL
+        localWebURL
     }
 
     var activeDirectDriveToken: String? {
-        storageMode == "gdrive" ? directDriveToken : nil
+        driveStatus.connected ? directDriveToken : nil
+    }
+
+    init() {
+        if let raw = UserDefaults.standard.data(forKey: Self.settingsDefaultsKey),
+           let decoded = try? JSONDecoder().decode(SlideshowSettings.self, from: raw) {
+            self.settings = decoded
+        } else {
+            self.settings = SlideshowSettings()
+        }
+    }
+
+    private func persistSettings() {
+        if let raw = try? JSONEncoder().encode(settings) {
+            UserDefaults.standard.set(raw, forKey: Self.settingsDefaultsKey)
+        }
     }
 
     var activeSlide: SlideDescriptor? {
@@ -69,41 +80,30 @@ final class ServerClient: ObservableObject {
     private var videoEnded = true
     private var slideArmedAt = Date()
 
-    var normalizedBaseURL: String {
-        var trimmed = serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty {
-            trimmed = "http://homeassistant.local:8090"
-        }
-        if !trimmed.hasPrefix("http://") && !trimmed.hasPrefix("https://") {
-            trimmed = "http://\(trimmed)"
-        }
-        while trimmed.hasSuffix("/") {
-            trimmed.removeLast()
-        }
-        return trimmed
-    }
-
     var effectiveLayoutMode: String {
-        localLayoutOverride.isEmpty ? settings.layout_mode : localLayoutOverride
+        settings.layout_mode
     }
 
     var effectiveMuted: Bool {
-        localMuteOverride ?? settings.mute_videos
+        settings.mute_videos
     }
 
     var effectivePhotoDurationSec: Int {
         max(2, settings.photo_duration_sec)
     }
 
-    func mediaURL(for item: MediaItem) -> URL? {
-        let encodedId = item.id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? item.id
-        let encodedName = item.name.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? item.name
-        return URL(string: "\(normalizedBaseURL)/media/\(encodedId)/\(encodedName)")
+    func loopbackMediaURL(for item: MediaItem) -> URL? {
+        LocalWebServer.shared.loopbackMediaURL(for: item)
     }
 
-    func thumbURL(for item: MediaItem, size: Int = 480) -> URL? {
-        let encodedId = item.id.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? item.id
-        return URL(string: "\(normalizedBaseURL)/api/thumb/\(encodedId)?size=\(size)")
+    func refreshSecurityState() {
+        isMasterConfigured = LocalWebServer.shared.isMasterConfigured
+        masterSetupCode = LocalWebServer.shared.masterSetupCode
+    }
+
+    func resetMasterAccess() {
+        _ = LocalWebServer.shared.resetMasterAccess()
+        refreshSecurityState()
     }
 
     func updateOrientation(for itemId: String, size: CGSize) {
@@ -122,17 +122,45 @@ final class ServerClient: ObservableObject {
 
     func start() {
         stop()
+        let webServer = LocalWebServer.shared
+        webServer.settingsProvider = { [weak self] in
+            self?.settings ?? SlideshowSettings()
+        }
+        webServer.onSettingsUpdated = { [weak self] updated in
+            self?.applyWebSettings(updated)
+        }
+        webServer.onLibraryChanged = { [weak self] in
+            Task { @MainActor [weak self] in
+                await self?.syncFromDrive(forceInitialAdvance: false, forceRefresh: true)
+            }
+        }
+        webServer.onDriveConnectionChanged = { [weak self] snap in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.driveStatus = snap
+                await self.syncFromDrive(forceInitialAdvance: true, forceRefresh: true)
+            }
+        }
+        webServer.onSecurityStateChanged = { [weak self] in
+            self?.refreshSecurityState()
+        }
+        webServer.start()
+        localWebURL = webServer.lanURL
+        refreshSecurityState()
+
         Task {
-            await syncFromServer(forceInitialAdvance: true)
+            await syncFromDrive(forceInitialAdvance: true)
         }
         syncTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
-                await self?.syncFromServer(forceInitialAdvance: false)
+                self?.localWebURL = LocalWebServer.shared.lanURL
+                await self?.syncFromDrive(forceInitialAdvance: false)
             }
         }
     }
 
     func stop() {
+        LocalWebServer.shared.stop()
         syncTimer?.invalidate()
         syncTimer = nil
         transitionTask?.cancel()
@@ -163,14 +191,15 @@ final class ServerClient: ObservableObject {
         activeDeckIsA = true
         topDeckOpacity = 1.0
         clearSlideTimers()
+        localWebURL = LocalWebServer.shared.lanURL
         Task {
-            await syncFromServer(forceInitialAdvance: true, forceRefresh: true)
+            await syncFromDrive(forceInitialAdvance: true, forceRefresh: true)
         }
     }
 
     func refreshLibraryNow() {
         Task {
-            await syncFromServer(forceInitialAdvance: false, forceRefresh: true)
+            await syncFromDrive(forceInitialAdvance: false, forceRefresh: true)
         }
     }
 
@@ -185,7 +214,8 @@ final class ServerClient: ObservableObject {
     }
 
     func toggleLayoutMode() {
-        localLayoutOverride = effectiveLayoutMode == "single" ? "mosaic" : "single"
+        settings.layout_mode = effectiveLayoutMode == "single" ? "mosaic" : "single"
+        persistSettings()
         preloadedNextSlide = nil
         preloadTask?.cancel()
         slideHistory = Array(slideHistory.prefix(max(0, historyIdx + 1)))
@@ -193,87 +223,111 @@ final class ServerClient: ObservableObject {
     }
 
     func toggleMute() {
-        localMuteOverride = !effectiveMuted
+        settings.mute_videos.toggle()
+        persistSettings()
     }
 
-    func loginWithPin(_ pin: String) async -> Bool {
-        guard let url = URL(string: "\(normalizedBaseURL)/api/auth/login") else { return false }
-        var req = URLRequest(url: url)
-        req.httpMethod = "POST"
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.httpBody = try? JSONSerialization.data(withJSONObject: ["pin": pin])
-        do {
-            let (_, resp) = try await URLSession.shared.data(for: req)
-            if let http = resp as? HTTPURLResponse, http.statusCode == 200 {
-                needsPinAuth = false
-                errorMessage = nil
-                await syncFromServer(forceInitialAdvance: true, forceRefresh: true)
-                return true
-            }
-            errorMessage = "Code PIN incorrect."
-        } catch {
-            errorMessage = error.localizedDescription
+    func cyclePhotoDuration() {
+        let presets = [5, 8, 12, 15, 20, 30]
+        let current = effectivePhotoDurationSec
+        let next = presets.first(where: { $0 > current }) ?? presets[0]
+        settings.photo_duration_sec = next
+        persistSettings()
+        if !isPaused, let slide = activeSlide {
+            schedulePhotoTickTimer(for: slide)
         }
-        return false
     }
 
-    func syncFromServer(forceInitialAdvance: Bool, forceRefresh: Bool = false) async {
+    func toggleShuffle() {
+        settings.shuffle.toggle()
+        persistSettings()
+        buildOrder()
+    }
+
+    func toggleShowClock() {
+        settings.show_clock.toggle()
+        persistSettings()
+    }
+
+    func disconnectDrive() async {
+        await GoogleDriveClient.shared.disconnect()
+        driveStatus = await GoogleDriveClient.shared.statusSnapshot()
+        directDriveToken = nil
+        items = []
+        slideHistory.removeAll()
+        historyIdx = -1
+        preloadedNextSlide = nil
+        deckA = nil
+        deckB = nil
+        clearSlideTimers()
+    }
+
+    func startManualDriveAuth(clientId: String, clientSecret: String, folderName: String) async throws -> String {
+        let redirectURI = "http://localhost:\(LocalWebServer.shared.port)/api/gdrive/callback"
+        let res = try await GoogleDriveClient.shared.startAuth(
+            clientId: clientId,
+            clientSecret: clientSecret,
+            folderName: folderName,
+            redirectURI: redirectURI
+        )
+        return res.authURL
+    }
+
+    func completeManualDriveAuth(codeOrURL: String) async throws {
+        let redirectURI = "http://localhost:\(LocalWebServer.shared.port)/api/gdrive/callback"
+        let snap = try await GoogleDriveClient.shared.exchangeAuthCode(codeOrURL, fallbackRedirectURI: redirectURI)
+        driveStatus = snap
+        await syncFromDrive(forceInitialAdvance: true, forceRefresh: true)
+    }
+
+    private func applyWebSettings(_ updated: SlideshowSettings) {
+        let prevDur = settings.photo_duration_sec
+        let prevLayout = settings.layout_mode
+        let prevShuffle = settings.shuffle
+        settings = updated
+        persistSettings()
+
+        if prevShuffle != updated.shuffle {
+            buildOrder()
+        }
+        if prevLayout != updated.layout_mode && activeSlide != nil {
+            preloadedNextSlide = nil
+            preloadTask?.cancel()
+            slideHistory = Array(slideHistory.prefix(max(0, historyIdx + 1)))
+            showStep(1)
+        } else if prevDur != updated.photo_duration_sec, !isPaused, let current = activeSlide {
+            schedulePhotoTickTimer(for: current)
+        }
+    }
+
+    func syncFromDrive(forceInitialAdvance: Bool, forceRefresh: Bool = false) async {
         if items.isEmpty { isLoading = true }
         defer { isLoading = false }
 
-        let mediaEndpoint = forceRefresh ? "\(normalizedBaseURL)/api/media?refresh=1" : "\(normalizedBaseURL)/api/media"
-        guard let statusURL = URL(string: "\(normalizedBaseURL)/api/status"),
-              let mediaURL = URL(string: mediaEndpoint) else {
-            errorMessage = "Adresse serveur invalide : \(serverURL)"
+        localWebURL = LocalWebServer.shared.lanURL
+        let snap = await GoogleDriveClient.shared.statusSnapshot()
+        driveStatus = snap
+
+        guard snap.connected else {
+            directDriveToken = nil
+            errorMessage = nil
+            if !items.isEmpty || activeSlide != nil {
+                items = []
+                slideHistory.removeAll()
+                historyIdx = -1
+                preloadedNextSlide = nil
+                deckA = nil
+                deckB = nil
+                clearSlideTimers()
+            }
             return
         }
 
         do {
-            var stReq = URLRequest(url: statusURL)
-            stReq.timeoutInterval = 8
-            var mediaReq = URLRequest(url: mediaURL)
-            mediaReq.timeoutInterval = 15
-
-            async let stPair = URLSession.shared.data(for: stReq)
-            async let mediaPair = URLSession.shared.data(for: mediaReq)
-            let (stData, stResp) = try await stPair
-            let (mData, mResp) = try await mediaPair
-
-            if let httpSt = stResp as? HTTPURLResponse, httpSt.statusCode == 200 {
-                if let decoded = try? JSONDecoder().decode(StatusResponse.self, from: stData) {
-                    if let lan = decoded.lan_url, !lan.isEmpty {
-                        lanURL = lan
-                    }
-                    storageMode = decoded.storage_mode ?? "local"
-                    directDriveToken = decoded.gdrive_direct_token
-                    if let ss = decoded.slideshow {
-                        let prevDur = settings.photo_duration_sec
-                        settings = ss
-                        if prevDur != ss.photo_duration_sec,
-                           !isPaused, let current = activeSlide {
-                            schedulePhotoTickTimer(for: current)
-                        }
-                    }
-                }
-            }
-
-            if let httpM = mResp as? HTTPURLResponse {
-                if httpM.statusCode == 401 {
-                    needsPinAuth = true
-                    errorMessage = "Code PIN requis par le serveur."
-                    return
-                }
-                if httpM.statusCode != 200 {
-                    errorMessage = "Erreur serveur HTTP \(httpM.statusCode)"
-                    return
-                }
-            }
-
-            let mediaPayload = try JSONDecoder().decode(MediaListResponse.self, from: mData)
-            needsPinAuth = false
+            directDriveToken = try await GoogleDriveClient.shared.getValidAccessToken()
+            let newItems = try await GoogleDriveClient.shared.listItems(forceRefresh: forceRefresh)
             errorMessage = nil
 
-            let newItems = mediaPayload.items
             for item in newItems {
                 let o = item.resolvedOrientation
                 if o != .unknown && orientationCache[item.id] == nil {
@@ -334,7 +388,7 @@ final class ServerClient: ObservableObject {
                 startBackgroundVideoWarmup()
             }
         } catch {
-            errorMessage = "Impossible de joindre \(normalizedBaseURL) (\(error.localizedDescription))"
+            errorMessage = "Erreur Google Drive : \(error.localizedDescription)"
         }
     }
 
@@ -494,36 +548,38 @@ final class ServerClient: ObservableObject {
         await withTaskGroup(of: (String, CGSize?).self) { group in
             for item in slide.tiles {
                 if item.isVideo {
-                    let thumb = thumbURL(for: item)
                     group.addTask {
-                        _ = await ImageMemoryCache.shared.prefetch(url: thumb, cacheKey: "thumb:\(item.id)")
+                        _ = await ImageMemoryCache.shared.prefetch(
+                            url: nil,
+                            cacheKey: "thumb:\(item.id)",
+                            driveThumbnailItemId: item.id,
+                            driveThumbnailSize: 480
+                        )
                         return (item.id, nil)
                     }
                     let isPlayingNow = activeSlide?.tiles.contains(where: { $0.id == item.id }) == true
                     if !isPlayingNow,
                        item.size > 0,
                        item.size <= min(150 * 1024 * 1024, VideoDiskCache.maxCachedFileBytes),
-                       VideoDiskCache.shared.cachedFileURL(itemId: item.id, fileName: item.name, expectedSize: item.size) == nil,
-                       let videoURL = mediaURL(for: item) {
+                       VideoDiskCache.shared.cachedFileURL(itemId: item.id, fileName: item.name, expectedSize: item.size) == nil {
                         Task.detached(priority: .utility) {
                             _ = await VideoDiskCache.shared.prefetch(
                                 item: item,
-                                remoteURL: videoURL,
+                                remoteURL: nil,
                                 directDriveToken: token,
-                                allowServerFallback: token == nil
+                                allowServerFallback: false
                             )
                         }
                     }
                 } else {
-                    let url = mediaURL(for: item)
-                    let fallbackThumb = thumbURL(for: item, size: 2048)
                     group.addTask {
                         let img = await ImageMemoryCache.shared.prefetch(
-                            url: url,
+                            url: nil,
                             cacheKey: item.id,
                             directDriveFileId: token != nil ? item.id : nil,
                             directDriveToken: token,
-                            fallbackThumbURL: fallbackThumb
+                            driveThumbnailItemId: item.id,
+                            driveThumbnailSize: 2048
                         )
                         return (item.id, img?.size)
                     }
@@ -563,13 +619,12 @@ final class ServerClient: ObservableObject {
                     try? await Task.sleep(nanoseconds: 3_000_000_000)
                     guard !Task.isCancelled else { return }
                 }
-                guard let remoteURL = self.mediaURL(for: video) else { continue }
                 let token = self.activeDirectDriveToken
                 _ = await VideoDiskCache.shared.prefetch(
                     item: video,
-                    remoteURL: remoteURL,
+                    remoteURL: nil,
                     directDriveToken: token,
-                    allowServerFallback: token == nil
+                    allowServerFallback: false
                 )
             }
         }
@@ -670,15 +725,14 @@ final class ServerClient: ObservableObject {
         let token = activeDirectDriveToken
         await withTaskGroup(of: (String, CGSize?).self) { group in
             for (_, replacement) in replacements {
-                let url = mediaURL(for: replacement)
-                let fallbackThumb = thumbURL(for: replacement, size: 2048)
                 group.addTask {
                     let img = await ImageMemoryCache.shared.prefetch(
-                        url: url,
+                        url: nil,
                         cacheKey: replacement.id,
                         directDriveFileId: token != nil ? replacement.id : nil,
                         directDriveToken: token,
-                        fallbackThumbURL: fallbackThumb
+                        driveThumbnailItemId: replacement.id,
+                        driveThumbnailSize: 2048
                     )
                     return (replacement.id, img?.size)
                 }
